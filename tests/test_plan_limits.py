@@ -84,7 +84,7 @@ def test_grouping_that_drops_a_requested_item_is_rejected(settings: Settings, an
 
 
 def test_oversized_plan_is_regrouped_before_any_section_is_written(settings: Settings) -> None:
-    section = {"paragraphs": ["This section sets out the proposed approach for the CRM cloud migration."],
+    section = {"paragraphs": ["The CRM migration to the cloud needs a feasibility assessment."],
                "items": []}
     no_issues = {"issues": []}
     fake = FakeLLM([ANALYSIS, {"tasks": GROUPED}, *[section] * 6, no_issues, no_issues])
@@ -92,7 +92,7 @@ def test_oversized_plan_is_regrouped_before_any_section_is_written(settings: Set
                        sleep=lambda _: None)
     rendered: list[Section] = []
 
-    def renderer(_: Analysis, sections: list[Section]) -> str:
+    def renderer(_: Analysis, sections: list[Section], _notes: object = None) -> str:
         rendered.extend(sections)
         return "plan.docx"
 
@@ -132,7 +132,7 @@ def test_merge_to_limit_redirects_dependencies_and_never_mixes_tools() -> None:
 
 def test_replan_that_still_exceeds_the_limit_is_merged_in_code(settings: Settings) -> None:
     """Regression: the live CRM request failed because the analyze plan and the re-plan both had 7 tasks."""
-    section = {"paragraphs": ["This section sets out the proposed approach for the CRM cloud migration."],
+    section = {"paragraphs": ["The CRM migration to the cloud needs a feasibility assessment."],
                "items": []}
     no_issues = {"issues": []}
     fake = FakeLLM([ANALYSIS, {"tasks": ONE_TASK_PER_ITEM}, *[section] * 6, no_issues, no_issues])
@@ -140,7 +140,7 @@ def test_replan_that_still_exceeds_the_limit_is_merged_in_code(settings: Setting
                        sleep=lambda _: None)
     rendered: list[Section] = []
 
-    def renderer(_: Analysis, sections: list[Section]) -> str:
+    def renderer(_: Analysis, sections: list[Section], _notes: object = None) -> str:
         rendered.extend(sections)
         return "plan.docx"
 

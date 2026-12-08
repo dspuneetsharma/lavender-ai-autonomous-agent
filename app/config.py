@@ -24,6 +24,7 @@ class Settings(BaseSettings):
     groq_api_key: SecretStr | None = None
     groq_model: str = "openai/gpt-oss-120b"
     groq_reasoning_effort: Literal["low", "medium", "high"] = "low"
+    llm_temperature: float | None = Field(None, ge=0, le=2)  # None: the provider's default
     llm_call_timeout_s: float = Field(30.0, gt=0)
     llm_schema_retries: int = Field(2, ge=0)
     llm_max_rate_limit_waits: int = Field(3, ge=0)
@@ -48,6 +49,9 @@ class Settings(BaseSettings):
     min_plan_tasks: int = Field(2, ge=1)
     max_plan_tasks: int = Field(6, ge=1)
     max_repair_sections: int = Field(3, ge=0)
+    # A paragraph sentence needs at least this share of its content words in the request, else it is
+    # sent for repair and, if still unsupported, removed (and listed in the document and warnings).
+    paragraph_support_threshold: float = Field(0.5, ge=0, le=1)
 
     # Paths and logging
     output_dir: Path = PROJECT_ROOT / "outputs"

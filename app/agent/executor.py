@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from app.agent.prompting import (
     assumptions_block,
     category_guidance,
+    conflicts_block,
+    derived_facts_block,
     document_line,
     join_blocks,
     missing_info_block,
@@ -150,6 +152,8 @@ def task_messages(
         requested_items_block(analysis, task.covers),
         missing_info_block(analysis, task.covers),
         assumptions_block(analysis),
+        conflicts_block(analysis, request_text),
+        derived_facts_block(request_text),
         outline if include_outline else None,
         f"Content of the sections this task depends on:\n{prerequisite_text}" if prerequisites else None,
     )

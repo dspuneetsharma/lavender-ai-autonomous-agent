@@ -3,6 +3,8 @@
 import json
 from collections.abc import Iterable
 
+from app.facts import derived_end_date, format_date
+from app.grounding import schedule_conflicts
 from app.llm import Message
 from app.schemas import Analysis, Section
 
@@ -15,8 +17,9 @@ PLANNING_GUIDANCE = (
     "This is a planning document: facts the user supplied (e.g. an existing budget, assigned owners, "
     "agreed deadlines) are records; everything you suggest is a labelled proposal. Unknown team members "
     "do not stop you suggesting roles: an owner may be a job function such as \"Product lead\" in a "
-    "labelled proposal; never invent a named person (people named in the request keep their names), "
-    "and never imply that staff are available."
+    "labelled proposal; never invent a named person (people named in the request keep their names; "
+    "when the request names who holds a role, e.g. \"Project lead: <name>\", use that name, not the "
+    "role), and never imply that staff are available."
 )
 
 
@@ -67,6 +70,29 @@ def section_json(section: Section) -> str:
     """Compact JSON of a section's content (no pipeline metadata)."""
     return section.model_dump_json(
         include={"heading", "paragraphs", "items", "table", "missing_source_note"}, exclude_none=True
+    )
+
+
+def conflicts_block(analysis: Analysis, request_text: str) -> str | None:
+    """Conflicts code found in the request's dates, so content states them instead of hiding them."""
+    conflicts = schedule_conflicts(analysis, request_text)
+    if not conflicts:
+        return None
+    return (
+        "The request contradicts itself; state this as an open issue the user must resolve and never "
+        "silently change or reconcile the dates: " + " ".join(conflicts)
+    )
+
+
+def derived_facts_block(request_text: str) -> str | None:
+    """An end date code computed from the request's start date and duration, so no step is scheduled later."""
+    derived = derived_end_date(request_text)
+    if derived is None:
+        return None
+    end = format_date(derived.end)
+    return (
+        f"Derived from the request by code: {derived.duration} from {format_date(derived.start)} ends on "
+        f"{end}. Schedule nothing after {end}."
     )
 
 

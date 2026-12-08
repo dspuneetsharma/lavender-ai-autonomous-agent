@@ -17,3 +17,6 @@ outputs/
 .idea/
 Thumbs.db
 .DS_Store
+
+# Local notes that may hold secrets
+fluid-agent.txt

@@ -9,7 +9,9 @@ import re
 import tempfile
 import unicodedata
 import uuid
+from collections import Counter
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 
@@ -21,6 +23,8 @@ from docx.oxml.ns import qn
 from docx.shared import Pt, RGBColor
 from docx.table import _Cell
 
+from app.facts import FactSource
+from app.grounding import TO_BE_CONFIRMED
 from app.schemas import Analysis, Assumption, Item, Section, Table
 
 logger = logging.getLogger(__name__)
@@ -41,9 +45,30 @@ _PROPOSAL_LEGEND = (
     "Items marked Proposed, Recommended, Potential or Illustrative are suggestions or possibilities, "
     "not agreed decisions or confirmed facts."
 )
-_NO_ASSUMPTIONS = "No planning assumptions were needed; all content is based on the request."
+_NO_ASSUMPTIONS = (
+    "No assumptions or suggestions were added; every item and sentence was checked against the request."
+)
+_ADDED_INTRO = "Added beyond the request (labelled in the document):"
+_TBC_INTRO = "Not stated in the request, so marked \u201cTo be confirmed\u201d:"
+_REMOVED_INTRO = "Removed because the request does not support them:"
+_CONFLICT_TAG = "Conflict in the request \u2014 to be resolved: "
+_KEY_DETAILS_TAG = "Key details from the request: "
 
 ColumnGetter = Callable[[Item], str]
+
+
+@dataclass(frozen=True)
+class DocumentNotes:
+    """What code found that the reader must see.
+
+    conflicts: contradictions in the request's dates; key_details: request sentences whose facts the
+    content still did not mention (shown verbatim); removed_sentences: (heading, sentence) pairs removed
+    because the request does not support them.
+    """
+
+    conflicts: tuple[str, ...] = ()
+    key_details: tuple[str, ...] = ()
+    removed_sentences: tuple[tuple[str, str], ...] = ()
 
 
 class RenderError(Exception):
@@ -56,10 +81,12 @@ class DocxRenderer:
     def __init__(self, output_dir: Path) -> None:
         self._output_dir = output_dir
 
-    def __call__(self, analysis: Analysis, sections: Sequence[Section]) -> str:
+    def __call__(
+        self, analysis: Analysis, sections: Sequence[Section], notes: DocumentNotes | None = None
+    ) -> str:
         title = analysis.title or "Document"
         name = document_name(title)
-        document = build_document(analysis, sections)
+        document = build_document(analysis, sections, notes)
         try:
             self._output_dir.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
@@ -84,8 +111,12 @@ def is_safe_document_name(name: str) -> bool:
 # --------------------------------------------------------------------------- building
 
 
-def build_document(analysis: Analysis, sections: Sequence[Section]) -> DocxDocument:
-    """Title, subtitle, optional proposal legend, one heading per section, then Assumptions."""
+def build_document(
+    analysis: Analysis, sections: Sequence[Section], notes: DocumentNotes | None = None
+) -> DocxDocument:
+    """Title, subtitle, proposal legend, conflicts and key details, one heading per section, then
+    Assumptions."""
+    notes = notes or DocumentNotes()
     document = Document()
     _apply_base_styles(document)
 
@@ -94,10 +125,14 @@ def build_document(analysis: Analysis, sections: Sequence[Section]) -> DocxDocum
                          f"Prepared {date.today():%d %B %Y}")
     if any(item.kind == "proposal" for section in sections for item in _all_items(section)):
         _add_muted(document, _PROPOSAL_LEGEND)
+    for conflict in notes.conflicts:
+        _add_tagged(document, _CONFLICT_TAG, conflict)
+    if notes.key_details:
+        _add_tagged(document, _KEY_DETAILS_TAG, " ".join(notes.key_details))
 
     for section in sections:
         _add_section(document, section)
-    _add_assumptions(document, analysis.assumptions)
+    _add_assumptions(document, analysis.assumptions, sections, notes.removed_sentences)
 
     document.sections[0].footer.paragraphs[0].text = _FOOTER_TEXT
     return document
@@ -130,7 +165,7 @@ def _add_item(document: DocxDocument, item: Item) -> None:
         tag = paragraph.add_run(f"{basis}: ")
         tag.bold = True
         tag.font.color.rgb = _ACCENT
-    paragraph.add_run(item.text)
+    paragraph.add_run(_display_text(item))
     details = "; ".join(
         f"{label}: {value}"
         for label, value in (("Owner", item.owner), ("Due", item.due), ("Value", _value(item)))
@@ -157,7 +192,7 @@ def _add_table(document: DocxDocument, table: Table) -> None:
 def _table_columns(table: Table) -> list[tuple[str, ColumnGetter]]:
     """Main text column, then owner/due/value when any row uses them, then Basis if any row is a proposal."""
     columns: list[tuple[str, ColumnGetter]] = [
-        (_header(table.columns.text, "text", "Item"), lambda item: item.text)
+        (_header(table.columns.text, "text", "Item"), _display_text)
     ]
     fields: tuple[tuple[str, str, ColumnGetter], ...] = (
         ("owner", "Owner", lambda item: item.owner),
@@ -174,8 +209,11 @@ def _table_columns(table: Table) -> list[tuple[str, ColumnGetter]]:
 
 
 def _value(item: Item) -> str | None:
-    """The value field, hidden when it only repeats the owner (e.g. "Owner: Abhinav (Project Lead)")."""
+    """The value field, hidden when it only repeats the owner (e.g. "Owner: Abhinav (Project Lead)")
+    or the item's own text (e.g. "Budget: \u20b940,000" with value "\u20b940,000")."""
     if item.value and item.owner and item.owner.casefold() in item.value.casefold():
+        return None
+    if item.value and FactSource.from_text(item.text).supports_value(item.value):
         return None
     return item.value
 
@@ -199,22 +237,73 @@ def _set_header_cell(cell: _Cell, text: str) -> None:
     cell._tc.get_or_add_tcPr().append(shading)
 
 
-def _add_assumptions(document: DocxDocument, assumptions: Sequence[Assumption]) -> None:
+def _add_assumptions(
+    document: DocxDocument,
+    assumptions: Sequence[Assumption],
+    sections: Sequence[Section],
+    removed_sentences: Sequence[tuple[str, str]],
+) -> None:
+    """Everything the document adds to or leaves out of the request, built from its actual content."""
     document.add_heading(ASSUMPTIONS_HEADING, level=1)
-    if not assumptions:
-        _add_muted(document, _NO_ASSUMPTIONS, italic=True)
-        return
     for assumption in assumptions:
         paragraph = document.add_paragraph(style="List Bullet")
         paragraph.add_run(f"Assumption {assumption.id}: ").bold = True
         paragraph.add_run(assumption.statement)
         paragraph.add_run(f" — {assumption.rationale}").font.color.rgb = _MUTED
+    added = [line for line in map(_labelled_counts, sections) if line]
+    to_confirm = [line for line in map(_to_confirm_count, sections) if line]
+    removed = [f"{heading}: \u201c{sentence}\u201d" for heading, sentence in removed_sentences]
+    for intro, lines in ((_ADDED_INTRO, added), (_TBC_INTRO, to_confirm), (_REMOVED_INTRO, removed)):
+        if lines:
+            _add_muted(document, intro)
+            for line in lines:
+                document.add_paragraph(line, style="List Bullet")
+    if not (assumptions or added or to_confirm or removed):
+        _add_muted(document, _NO_ASSUMPTIONS, italic=True)
+
+
+def _labelled_counts(section: Section) -> str | None:
+    """E.g. "Risks: 3 labelled Potential, 3 labelled Proposed"."""
+    labels = Counter(item.label or "Proposed" for item in _all_items(section) if item.kind == "proposal")
+    if not labels:
+        return None
+    return f"{section.heading}: " + ", ".join(f"{count} labelled {label}" for label, count in labels.items())
+
+
+def _to_confirm_count(section: Section) -> str | None:
+    count = sum(
+        1
+        for item in _all_items(section)
+        for value in (item.owner, item.due, item.value)
+        if value and value.strip().casefold() == TO_BE_CONFIRMED.casefold()
+    )
+    return f"{section.heading}: {count} field{'s' if count != 1 else ''}" if count else None
+
+
+def _add_tagged(document: DocxDocument, tag: str, text: str) -> None:
+    paragraph = document.add_paragraph()
+    run = paragraph.add_run(tag)
+    run.bold = True
+    run.font.color.rgb = _ACCENT
+    paragraph.add_run(text)
 
 
 def _add_muted(document: DocxDocument, text: str, italic: bool = False) -> None:
     run = document.add_paragraph().add_run(text)
     run.italic = italic
     run.font.color.rgb = _MUTED
+
+
+def _display_text(item: Item) -> str:
+    """Item text as shown: without a leading repeat of its label ("Potential: Potential budget overruns"
+    -> "Budget overruns") and with a capital first letter, unless the first word is mixed case ("iPhone")."""
+    text = item.text.strip()
+    if item.kind == "proposal" and item.label:
+        text = re.sub(rf"^{item.label}\b[\s:,-]*(?=\S)", "", text, flags=re.IGNORECASE)
+    first_word = text.split(maxsplit=1)[0] if text else ""
+    if first_word[:1].islower() and not any(char.isupper() for char in first_word):
+        text = text[0].upper() + text[1:]
+    return text
 
 
 def _basis(item: Item) -> str | None:

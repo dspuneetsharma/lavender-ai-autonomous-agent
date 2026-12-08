@@ -66,7 +66,7 @@ def run_pipeline(settings: Settings, make_client) -> Callable[..., PipelineRun]:
         client, fake = make_client(replies, tokens_per_reply, current)
         rendered: list[list[Section]] = []
 
-        def recording_renderer(_: Analysis, sections: Sequence[Section]) -> str:
+        def recording_renderer(_: Analysis, sections: Sequence[Section], _notes: object = None) -> str:
             rendered.append(list(sections))
             return "document.docx"
 

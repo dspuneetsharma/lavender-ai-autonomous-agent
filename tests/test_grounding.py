@@ -136,6 +136,15 @@ def test_gate_rejects_a_proposal_with_an_assumption_id_but_no_label(
     assert len(failures) == 1 and "has no label" in failures[0]
 
 
+def test_gate_rejects_an_unlabelled_proposal(planning_analysis: Analysis) -> None:
+    """The gate is the backstop: the pipeline auto-labels suggestions first, but the gate still checks."""
+    item = Item(type="task", kind="proposal", text="Hold a retrospective")
+
+    assert _gate_one(item, planning_analysis) == [
+        "'Phases': proposal 'Hold a retrospective' has no label (Proposed, Recommended, Potential or Illustrative)."
+    ]
+
+
 @pytest.mark.parametrize("assumption_id", ["A1", None])
 def test_gate_accepts_a_labelled_proposal_with_or_without_an_assumption_id(
     analysis_with_assumption: Analysis, assumption_id: str | None

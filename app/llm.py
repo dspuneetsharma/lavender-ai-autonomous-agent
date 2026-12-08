@@ -249,14 +249,18 @@ class Transport(Protocol):
 class GroqTransport:
     """Groq chat completions in JSON mode, with SDK retries disabled so the client controls them."""
 
-    def __init__(self, api_key: str, model: str, reasoning_effort: str) -> None:
+    def __init__(
+        self, api_key: str, model: str, reasoning_effort: str, temperature: float | None = None
+    ) -> None:
         self._client = groq.Groq(api_key=api_key, max_retries=0)
         self._model = model
         self._reasoning_effort = reasoning_effort
+        self._temperature = temperature
 
     def complete(
         self, messages: Sequence[Message], max_completion_tokens: int, timeout_s: float
     ) -> Completion:
+        optional = {} if self._temperature is None else {"temperature": self._temperature}
         try:
             response = self._client.chat.completions.create(
                 model=self._model,
@@ -266,6 +270,7 @@ class GroqTransport:
                 reasoning_effort=self._reasoning_effort,
                 include_reasoning=False,
                 timeout=timeout_s,
+                **optional,
             )
         except groq.RateLimitError as exc:
             raise rate_limited_from(exc) from exc
@@ -534,6 +539,7 @@ def build_llm_client(settings: Settings) -> LLMClient:
         api_key=settings.groq_api_key.get_secret_value(),
         model=settings.groq_model,
         reasoning_effort=settings.groq_reasoning_effort,
+        temperature=settings.llm_temperature,
     )
     pacer = TokenPacer(settings.pacer_window_tokens, settings.pacer_window_s)
     return LLMClient(transport, pacer, settings)

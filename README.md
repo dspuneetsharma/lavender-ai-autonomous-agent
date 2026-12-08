@@ -2,7 +2,7 @@
 
 ![Python](https://img.shields.io/badge/python-3.10%2B-blue)
 ![FastAPI](https://img.shields.io/badge/FastAPI-API-009688)
-![Tests](https://img.shields.io/badge/tests-136%20passing-brightgreen)
+![Tests](https://img.shields.io/badge/tests-189%20passing-brightgreen)
 
 **▶ Live demo: [lavender-ai-autonomous-agent.onrender.com](https://lavender-ai-autonomous-agent.onrender.com)**
 <br><sub>Free hosting: the first visit may take about 30 s to wake the server. A document takes 2–6 minutes.
@@ -33,7 +33,7 @@ document that fails its own checks is never delivered.
 - Plan → write → ground → review → repair → render, with every LLM output validated by strict Pydantic schemas.
 - Four layers of guardrails enforced in code: input screens, plan validation, fact grounding and a final gate.
 - Token budgeting and a process-wide rate pacer built for a free-tier LLM API.
-- 136 offline tests with a fake LLM, plus measured live runs with the exact inputs and outputs in `samples/`.
+- 189 offline tests with a fake LLM, plus measured live runs with the exact inputs and outputs in `samples/`.
 
 ## How it works
 
@@ -159,18 +159,57 @@ Four layers, each enforced in code:
    **Required** is set by code: a task is required if and only if it covers a requested item.
 3. **Grounding, after writing:**
    - Every item is a **record** (a fact from the request) or a **proposal** (the agent's suggestion).
-   - A record must quote the request. Each fact field (owner, due, value) is checked on its own; an
-     unsupported one becomes **"To be confirmed"**, and an unsupported record is removed. In record
-     documents such as minutes, decisions, actions, attendees and figures are always treated as records.
-   - Unknown assumption IDs are stripped.
+   - A record must quote the request: as one run, or with words left out but the rest in the same order
+     within one clause of a request sentence, with the same negations ("not", "no"). Each fact field
+     (owner, due, value) is checked on its own; an unsupported one becomes **"To be confirmed"**, and an
+     unsupported record is removed. A record's owner must be named in the request sentence the record
+     comes from; otherwise it shows as "Name (Proposed)". Owners are names only ("Project lead: Anita
+     Rao" → "Anita Rao"); a field that doesn't apply (owner or due on a budget figure or a risk) is left
+     empty unless the request states it. In record
+     documents such as minutes, decisions, actions, attendees, figures, discussion points and risks are
+     always treated as records (unless the user asked for suggestions or recommendations).
+   - Unknown assumption IDs are stripped. A bullet that only repeats its section heading is dropped.
+     A suggested risk is always labelled **Potential** (type "risk", or an untyped point in a "Risks"
+     section); its mitigation keeps "Proposed".
+   - **Paragraphs are grounded too:** a sentence is unsupported when fewer than
+     `PARAGRAPH_SUPPORT_THRESHOLD` (default 0.5) of its content words appear in the request (number words,
+     plurals and word forms allowed; sentences with fewer than 3 unsupported words are never flagged).
+     A section with unsupported sentences is sent to repair; whatever is still unsupported is removed,
+     listed in the warnings and listed under "Removed" in the Assumptions section.
+   - **Request-facts checklist:** names, numbers, dates and amounts in the request must appear in the
+     document. A missing one sends the section that shares most words with it to repair; if it is still
+     missing, the request sentence is shown verbatim under "Key details from the request".
+   - **No text about the document:** a sentence such as "This proposal outlines…", "Define the…" or "as
+     requested", or one whose own words mostly copy the task's purpose, is sent to repair and removed if
+     it survives (with a warning). A short intro to the items below is allowed.
+   - **Stated goals are records:** a suggestion that only restates a request sentence (at most one new
+     word) becomes a record quoting that sentence; one that restates it but adds claims is sent to repair.
+   - **Derived end date:** when the request gives exactly one start date and one duration (e.g. 5 January
+     2027 + 8 weeks), code computes the end date (2 March 2027) and gives it to the writer, reviewer and
+     repair. A date after it is sent to repair; if it remains, the run is partial with a warning.
+   - **Repairs:** at most 3 sections per run (`MAX_REPAIR_SECTIONS`). Sections the reviewer flagged come
+     first, then sections with code findings only. A code-only repair never fails the run: if it fails or
+     makes things worse, the original is kept and code applies the fallbacks above.
+   - **Contradictory dates:** the planner extracts dated phases; code checks that no phase ends before it
+     starts or starts before a phase it depends on ends (only dates that are in the request count). A
+     conflict is shown at the top of the document, given to the writer and reviewer, and makes the run
+     partial.
    - A completeness re-check marks a requested section with no source facts as "to be confirmed"
-     (partial) and fails a required section with nothing supported.
+     (partial) and fails a required section with nothing supported. When the request names no specific
+     items (so no section is required), the run succeeds if at least one section keeps content.
    - After review, a record repeated in several sections (e.g. a decision under both "Meeting Details"
      and "Decisions") is kept only where items of its type make up the largest share. Ties keep both
      copies, proposals are never removed, and a section is never emptied this way.
 4. **Final gate, before rendering:** every requested item is covered, **every proposal carries a visible
    label** (Proposed, Recommended, Potential or Illustrative; an assumption ID alone is not enough), and
-   no required section contains placeholder text. Any failure means no document.
+   no required section contains placeholder text. Any failure means no document. Just before the gate, a
+   suggestion still unlabelled after repair is labelled "Proposed" with a warning; the gate stays as the
+   backstop.
+5. **Truthful Assumptions section:** built from the document's content: the planner's assumptions, how
+   many labelled suggestions each section adds, which fields are "To be confirmed", and every removed
+   sentence. "No assumptions or suggestions were added" appears only when that is true. Item text is shown
+   with a capital first letter and without a repeat of its label ("Potential: Potential budget overruns"
+   → "Potential: Budget overruns").
 
 **Budget guardrails:**
 - a per-request token ceiling and deadline;
@@ -206,7 +245,7 @@ the old 300 s deadline (see DECISIONS.md, "Fix: budget limits sized for the Groq
 
 ### Offline code checks (pytest + FakeLLM)
 
-**136 tests, all passing in about 1.3 s, no warnings, no API key.** FakeLLM replaces only the network
+**189 tests, all passing in about 2 s, no warnings, no API key.** FakeLLM replaces only the network
 call, so the real retry, pacing, budget, planning, grounding, review, gate, rendering and API code all
 runs. Tests use code defaults (`.env` is ignored), so results don't depend on the machine.
 
@@ -222,6 +261,9 @@ runs. Tests use code defaults (`.env` is ignored), so results don't depend on th
 | 8. Review: chunking within cap, oversized section, repair + verify, unresolved, incomplete | `test_pipeline.py` |
 | 9. Gate / render failure → no link; docx reopens correctly; unused table columns hidden; path traversal rejected | `test_pipeline.py`, `test_docx.py`, `test_api.py` |
 | Duplicates: a record repeated across sections stays where its type belongs; ties and proposals kept | `test_duplicates.py` |
+| Dec 2026 regressions: missing request facts, unsupported paragraph sentences, truthful Assumptions, heading-echo bullets, repeated values, risk labels, invented points in minutes, contradictory dates | `test_regressions_dec2026.py` |
+| Code findings: repair on their own (reviewer-flagged first, never failing the run), auto "Proposed" label, stated goals as records, derived end date, text about the document, empty paragraphs, item types, optional temperature, date parsing | `test_code_findings.py` |
+| 120b live regressions: no requested items, quotes with words left out, owners not assigned by the request, role prefixes, fields that don't apply, repeated label words, capital first letter | `test_regressions_120b.py` |
 
 Regression tests replay each live failure found during development: the 8-section deadline skip, the
 7-task re-plan, the required extra "Conclusion", the duplicated Assumptions section, and the day plan
@@ -303,8 +345,13 @@ part of `samples/`.
   the free daily limit is used up and when to try again. `GROQ_MODEL=openai/gpt-oss-20b` is a drop-in
   fallback with its own quota. The attempts table was measured on 120b; the UI screenshot run is on 20b.
 - **Grounding understands formats, not synonyms:** "8am-12pm" matches "8am to 12 pm" and "31 March"
-  matches "March 31", but "end of March" or a reworded name becomes "To be confirmed". Only structured
-  items are grounded; free paragraphs rely on the prompt rules and the review.
+  matches "March 31", but "end of March" or a reworded name becomes "To be confirmed".
+- **Paragraph grounding is a word-overlap check, not understanding.** An invented claim that reuses the
+  request's words can pass, and a useful sentence about the plan can be removed (it is then listed in the
+  document). Suggestions belong in labelled items, which are not affected.
+- **Contradiction checks cover dated phases only**, plus dates after an end derived from one start date
+  and one duration. Other conflicts in a request rely on the review. Code findings can add up to 3 repair
+  calls per run, which costs time and quota.
 - **Keyword input screens** catch obvious injection and unsafe requests only. They are not a classifier.
 - **Merging over-long plans is by position**, not meaning; it never merges dependent tasks or mixes
   tools.
@@ -321,7 +368,7 @@ part of `samples/`.
 ```
 app/                FastAPI app, settings, LLM wrapper, guardrails, grounding, tools, agent/, docx builder
 static/             Chat UI (Lavender)
-tests/              136 offline tests (pytest + FakeLLM)
+tests/              189 offline tests (pytest + FakeLLM)
 samples/            Demo requests, and per attempt the JSON response and Word file
 docs/DECISIONS.md   Decisions, rejected alternatives, design Q&A
 .env.example        Every setting, with comments

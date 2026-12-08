@@ -16,7 +16,7 @@ TaskId = Annotated[str, StringConstraints(pattern=r"^T\d+$")]
 
 DocumentCategory = Literal["record", "planning"]
 ItemKind = Literal["record", "proposal"]
-ItemType = Literal["decision", "action", "attendee", "figure", "milestone", "task", "role", "point"]
+ItemType = Literal["decision", "action", "attendee", "figure", "milestone", "task", "role", "point", "risk"]
 ProposalLabel = Literal["Proposed", "Recommended", "Potential", "Illustrative"]
 Severity = Literal["material", "minor"]
 IssueType = Literal[
@@ -81,6 +81,15 @@ class Plan(LLMModel):
     tasks: list[Task]
 
 
+class SchedulePhase(LLMModel):
+    """A dated phase the request states; code checks that a phase starts after those it depends on."""
+
+    name: NonEmptyStr
+    start: str | None = Field(None, description="Start date exactly as the request writes it")
+    end: str | None = Field(None, description="End date exactly as the request writes it")
+    depends_on: list[str] = Field(default_factory=list, description="Names of phases that must finish first")
+
+
 class Analysis(LLMModel):
     """Output of the analyze call: what was asked, what is known, and the plan."""
 
@@ -102,6 +111,9 @@ class Analysis(LLMModel):
         description="Requested items fulfilled by the automatic Assumptions section (needs assumptions)",
     )
     tasks: list[Task] = Field(default_factory=list)
+    schedule: list[SchedulePhase] = Field(
+        default_factory=list, description="Phases or stages the request gives dates or dependencies for"
+    )
 
     @model_validator(mode="after")
     def _consistent(self) -> "Analysis":
@@ -159,6 +171,14 @@ class SectionContent(LLMModel):
 
     paragraphs: list[NonEmptyStr] = Field(default_factory=list)
     items: list[Item] = Field(default_factory=list)
+
+    @field_validator("paragraphs", mode="before")
+    @classmethod
+    def _drop_empty_paragraphs(cls, value: object) -> object:
+        """An empty paragraph carries nothing; drop it instead of rejecting the whole reply."""
+        if isinstance(value, list):
+            return [p for p in value if not (isinstance(p, str) and not p.strip())]
+        return value
 
 
 class TableContent(LLMModel):

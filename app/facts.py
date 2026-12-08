@@ -5,8 +5,10 @@ Times, dates and numbers in both texts become canonical forms ("8am", "8 am" and
 A bare hour such as "from 7" stays ambiguous and matches 07:00 or 19:00.
 """
 
+import calendar
 import re
 from dataclasses import dataclass
+from datetime import date, timedelta
 from decimal import Decimal
 
 from app.guardrails import normalize_text
@@ -38,6 +40,13 @@ _HOUR_CONTEXT = frozenset({"from", "at", "by", "to", "between", "around", "befor
 _CONNECTORS = frozenset({"a", "an", "and", "at", "by", "from", "in", "of", "on", "the", "to"})
 _SCALES = {"k": 1_000, "m": 1_000_000}
 _NAMED_TIMES = {"noon": "t12:00", "midday": "t12:00", "midnight": "t00:00"}
+_NUMBER_WORDS = {
+    word: number
+    for number, word in enumerate(
+        "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen "
+        "fifteen sixteen seventeen eighteen nineteen twenty".split()
+    )
+} | {"thirty": 30, "forty": 40, "fifty": 50, "sixty": 60, "seventy": 70, "eighty": 80, "ninety": 90}
 
 
 @dataclass(frozen=True)
@@ -83,7 +92,13 @@ def tokenize(text: str) -> list[Token]:
 
 
 def _words(text: str) -> list[Token]:
-    return [frozenset({_RANGE_WORDS.get(word, word)}) for word in _WORD.findall(text)]
+    """Word tokens; a number word also reads as its number, so "eight weeks" matches "8 weeks"."""
+    tokens: list[Token] = []
+    for word in _WORD.findall(text):
+        word = _RANGE_WORDS.get(word, word)
+        number = _NUMBER_WORDS.get(word)
+        tokens.append(frozenset({word, f"n{number}"}) if number is not None else frozenset({word}))
+    return tokens
 
 
 def _fact_tokens(match: re.Match[str]) -> list[Token]:
@@ -157,3 +172,241 @@ def _month_number(name: str) -> int:
 
 def _day_number(day: str) -> int:
     return int(day.rstrip("stndrh"))
+
+
+# --------------------------------------------------------------------------- sentence support
+
+_STOPWORDS = frozenset(
+    "a about above after all also an and any are as at be been before being below between both but by "
+    "can could did do does during each either for from had has have he her his how i if in into is it "
+    "its may might more most must no nor not of on or our out over own per she should so some such than "
+    "that the their them then there these they this those through to too under up us very was we were "
+    "what when where which while who will with within would you your "
+    # framing words that introduce content without adding a claim
+    "following outlined overall key proposed propose recommended recommend suggested suggest potential "
+    "illustrative section document include includes including below".split()
+)
+
+
+_SUFFIXES = (
+    ("ations", "at"), ("ation", "at"), ("ions", ""), ("ion", ""), ("ings", ""), ("ing", ""),
+    ("ies", "y"), ("ed", ""), ("es", ""), ("s", ""), ("e", ""),
+)
+
+
+def stem(word: str) -> str:
+    """A light, symmetric stem: "students"/"student", "tracking"/"track", "migration"/"migrate"."""
+    for suffix, replacement in _SUFFIXES:
+        if word.endswith(suffix) and len(word) - len(suffix) >= 3 and not (suffix == "s" and word.endswith("ss")):
+            word = word[: -len(suffix)] + replacement
+            break
+    if len(word) > 3 and word[-1] == word[-2] and word[-1] not in "aeiouls":
+        word = word[:-1]  # "planned" -> "plann" -> "plan"
+    return word
+
+
+def _is_canonical(reading: str) -> bool:
+    """Canonical fact readings look like n8, d01-05 or t10:00."""
+    return len(reading) > 1 and reading[0] in "ndt" and reading[1].isdigit()
+
+
+def _stemmed(token: Token) -> Token:
+    return frozenset(reading if _is_canonical(reading) else stem(reading) for reading in token)
+
+
+def content_tokens(text: str) -> list[Token]:
+    """Tokens that carry meaning: facts and non-stopwords of two or more letters, stemmed."""
+    return [
+        _stemmed(token)
+        for token in tokenize(text)
+        if any(_is_canonical(r) for r in token)
+        or not any(r in _STOPWORDS or len(r) < 2 or r in _RANGE_WORDS.values() for r in token)
+    ]
+
+
+def readings_of(text: str) -> frozenset[str]:
+    """Every stemmed reading in the text, for checking sentences or facts against it."""
+    return frozenset().union(*content_tokens(text)) if text else frozenset()
+
+
+def unsupported_words(sentence: str, source: frozenset[str]) -> tuple[int, int]:
+    """(content words not found in the source, all content words) for one sentence."""
+    tokens = content_tokens(sentence)
+    return sum(1 for token in tokens if not token & source), len(tokens)
+
+
+def split_sentences(text: str) -> list[str]:
+    return [part.strip() for part in _SENTENCE_END.split(text) if part.strip()]
+
+
+_SENTENCE_END = re.compile(r"(?<=[.!?])\s+(?=\S)")
+
+
+# --------------------------------------------------------------------------- request facts checklist
+
+_NOT_NAMES = frozenset(
+    "january february march april may june july august september october november december "
+    "jan feb mar apr jun jul aug sep sept oct nov dec i".split()
+)
+_WORD_SPAN = re.compile(r"[^\W_]+")
+
+
+@dataclass(frozen=True)
+class RequestFact:
+    """A name, number, date, time or amount the request states, and the sentence it comes from."""
+
+    text: str
+    sentence: str
+    tokens: tuple[Token, ...]
+    is_name: bool
+
+
+def request_facts(request_text: str) -> list[RequestFact]:
+    """Explicit facts every document must mention: names (capitalised words not starting a sentence,
+    not a month, not a label before a number such as "Phase 1"), and numbers, dates, times and amounts.
+    """
+    facts: list[RequestFact] = []
+    seen: set[tuple[Token, ...]] = set()
+    for sentence in split_sentences(request_text):
+        for text, is_name in [*_names(sentence), *_values(sentence)]:
+            tokens = tuple(_stemmed(t) for t in tokenize(text))
+            if tokens and tokens not in seen:
+                seen.add(tokens)
+                facts.append(RequestFact(text=text, sentence=sentence, tokens=tokens, is_name=is_name))
+    return facts
+
+
+def missing_facts(facts: list[RequestFact], document_text: str) -> list[RequestFact]:
+    """Facts that the document text never mentions (format and number-word differences allowed)."""
+    document = [_stemmed(token) for token in tokenize(document_text)]
+    readings = frozenset().union(*document) if document else frozenset()
+    return [fact for fact in facts if not _mentioned(fact, document, readings)]
+
+
+def _mentioned(fact: RequestFact, document: list[Token], readings: frozenset[str]) -> bool:
+    if not fact.is_name:
+        return all(token & readings for token in fact.tokens)
+    size = len(fact.tokens)
+    return any(
+        all(wanted & found for wanted, found in zip(fact.tokens, document[start : start + size]))
+        for start in range(len(document) - size + 1)
+    )
+
+
+def _names(sentence: str) -> list[tuple[str, bool]]:
+    """Runs of capitalised words separated only by spaces, skipping the sentence's first word."""
+    spans = list(_WORD_SPAN.finditer(sentence))
+    names: list[tuple[str, bool]] = []
+    run: list[re.Match[str]] = []
+
+    def close() -> None:
+        if run:
+            names.append((sentence[run[0].start() : run[-1].end()], True))
+            run.clear()
+
+    for index, span in enumerate(spans):
+        word = span.group()
+        following = spans[index + 1].group() if index + 1 < len(spans) else ""
+        is_name = (
+            index > 0
+            and word[0].isupper()
+            and not word[0].isdigit()
+            and word.casefold() not in _NOT_NAMES
+            and not following[:1].isdigit()  # "Phase 1", "Week 2": a label for a number
+        )
+        joined = bool(run) and sentence[run[-1].end() : span.start()].isspace()
+        if is_name and (joined or not run):
+            run.append(span)
+            continue
+        close()
+        if is_name:
+            run.append(span)
+    close()
+    return names
+
+
+def _values(sentence: str) -> list[tuple[str, bool]]:
+    text = _HYPHENATED.sub(" ", normalize_text(sentence))
+    return [(match.group(), False) for match in _FACT.finditer(text)]
+
+
+# --------------------------------------------------------------------------- calendar dates and durations
+
+_DURATION = re.compile(
+    r"\b(?P<count>\d{1,3}|" + "|".join(_NUMBER_WORDS) + r")[\s-]*(?:(?:working|business|calendar)\s+)?(?P<unit>day|week|month)s?\b"
+)
+_START_WORDS = ("start", "begin", "commenc", "kick")
+
+
+@dataclass(frozen=True)
+class DerivedEnd:
+    """An end date code derived from the request's start date and duration."""
+
+    start: date
+    duration: str
+    end: date
+
+
+def full_dates(text: str | None) -> list[date]:
+    """Every full calendar date (day, month and year) in text such as "1 February 2027"."""
+    if not text:
+        return []
+    tokens = tokenize(text)
+    found: list[date] = []
+    for index, token in enumerate(tokens):
+        days = sorted(r for r in token if _is_canonical(r) and r.startswith("d"))
+        if len(days) != 1:  # not a date, or an ambiguous 01/02
+            continue
+        for following in tokens[index + 1 : index + 3]:
+            years = [int(r[1:]) for r in following if _is_canonical(r) and r.startswith("n")]
+            if years and 1900 <= years[0] <= 2100:
+                month, day = (int(part) for part in days[0][1:].split("-"))
+                try:
+                    found.append(date(years[0], month, day))
+                except ValueError:
+                    pass
+                break
+    return found
+
+
+def parse_date(text: str | None) -> date | None:
+    """The first full calendar date in the text, or None."""
+    dates = full_dates(text)
+    return dates[0] if dates else None
+
+
+def derived_end_date(request_text: str) -> DerivedEnd | None:
+    """Start date + duration -> end date, when the request states exactly one of each.
+
+    The start date must be the only full date in a sentence mentioning a start ("Start date: 5 January
+    2027", "begins on ..."). "8 weeks" from 5 January 2027 ends on 2 March 2027 (start + 56 days).
+    """
+    starts = [
+        dates[0]
+        for sentence in split_sentences(request_text)
+        if any(word in normalize_text(sentence) for word in _START_WORDS)
+        and len(dates := full_dates(sentence)) == 1
+    ]
+    durations = list(_DURATION.finditer(_HYPHENATED.sub(" ", normalize_text(request_text))))
+    if len(starts) != 1 or len(durations) != 1:
+        return None
+    count_text, unit = durations[0].group("count"), durations[0].group("unit")
+    count = int(count_text) if count_text.isdigit() else _NUMBER_WORDS[count_text]
+    start = starts[0]
+    if unit == "month":
+        end = _add_months(start, count)
+    else:
+        end = start + timedelta(days=count * (7 if unit == "week" else 1))
+    return DerivedEnd(start=start, duration=durations[0].group(), end=end)
+
+
+def _add_months(start: date, months: int) -> date:
+    month_index = start.month - 1 + months
+    year, month = start.year + month_index // 12, month_index % 12 + 1
+    day = min(start.day, calendar.monthrange(year, month)[1])
+    return date(year, month, day)
+
+
+def format_date(value: date) -> str:
+    """E.g. "2 March 2027"."""
+    return f"{value.day} {value:%B %Y}"

@@ -8,6 +8,8 @@ from dataclasses import dataclass, field
 from app.agent.prompting import (
     assumptions_block,
     category_guidance,
+    conflicts_block,
+    derived_facts_block,
     document_line,
     join_blocks,
     request_block,
@@ -30,7 +32,9 @@ REVIEW_PROMPT = """You review sections of a document against the user's request.
 
 Report only real problems; return an empty issues list when the sections are fine. Issue types:
 - unsupported_fact: a name, date, number, owner or decision that is not in the request and is not a \
-labelled proposal or a cited assumption, or an item citing an assumption that does not support it.
+labelled proposal or a cited assumption, or an item citing an assumption that does not support it; also \
+a claim about the current situation, a problem, a cause or a benefit that the request does not state, \
+written as fact.
 - missing_requested_item: a requested item the section should fulfil but does not. "To be confirmed" \
 does not fulfil an explicit request for suggestions such as suggested roles. A missing requested item \
 is always material. Judge it only against the requested items listed for these sections; content in \
@@ -88,39 +92,66 @@ def review_and_repair(
     client: LLMClient,
     budget: RequestBudget,
     settings: Settings,
+    code_issues: dict[str, list[str]] | None = None,
 ) -> ReviewOutcome:
-    """Review all content sections, repair those with material issues, re-ground and verify them."""
+    """Review all content sections, repair flagged ones, re-ground and verify them.
+
+    A section is repaired when the reviewer reports a material issue or code found a problem
+    (`code_issues`: unsupported or meta sentences, missing request facts, late dates, ...). Reviewer-flagged
+    sections come first, because an unrepaired material issue fails the run; code-only sections fill the
+    remaining repair slots. A code-only repair never fails the run: if the repair call fails, empties the
+    section or the verification finds a material issue, the original section is kept and code applies its
+    own fallback afterwards.
+    """
     reviewable = [section for section in sections if section.missing_source_note is None]
     outcome = ReviewOutcome(sections=list(sections))
     headings = [section.heading for section in reviewable]
     material = _review(
         reviewable, headings, analysis, request_text, client, budget, settings, outcome.warnings
     )
-    if not material:
+    by_id = {section.task_id: section for section in sections}
+    reviewable_ids = {section.task_id for section in reviewable}
+    code_issues = {sid: problems for sid, problems in (code_issues or {}).items() if sid in reviewable_ids}
+    if not material and not code_issues:
         return outcome
 
-    to_repair = list(material)[: settings.max_repair_sections]
-    for section_id in list(material)[settings.max_repair_sections:]:
-        outcome.unresolved[section_id] = material[section_id]
+    queue = [*material, *(sid for sid in code_issues if sid not in material)]
+    to_repair = queue[: settings.max_repair_sections]
+    for section_id in queue[settings.max_repair_sections:]:
+        if section_id in material:
+            outcome.unresolved[section_id] = material[section_id]
 
     tasks = {task.id: task for task in plan.tasks}
-    by_id = {section.task_id: section for section in sections}
-    repaired = [
-        _repair(by_id[sid], material[sid], tasks, analysis, request_text, client, budget, settings)
-        for sid in to_repair
-    ]
+    repaired: list[Section] = []
+    for sid in to_repair:
+        problems = [*material.get(sid, []), *code_issues.get(sid, [])]
+        try:
+            repaired.append(_repair(by_id[sid], problems, tasks, analysis, request_text, client, budget, settings))
+        except ReviewIncomplete as exc:
+            if sid in material:
+                raise
+            outcome.warnings.append(f"'{by_id[sid].heading}': could not repair code findings; kept as written ({exc.reason}).")
     grounded = ground_sections(repaired, analysis, request_text)
     outcome.warnings.extend(grounded.warnings)
 
-    still_open = _review(
-        grounded.sections, headings, analysis, request_text, client, budget, settings, outcome.warnings
+    still_open = (
+        _review(grounded.sections, headings, analysis, request_text, client, budget, settings, outcome.warnings)
+        if grounded.sections
+        else {}
     )
     for section in grounded.sections:
+        sid = section.task_id
+        problem = None
         if not is_substantive(section, grounded.emptied_section_ids):
-            outcome.unresolved[section.task_id] = ["repair left no supported content"]
-        elif section.task_id in still_open:
-            outcome.unresolved[section.task_id] = still_open[section.task_id]
-        by_id[section.task_id] = section
+            problem = ["repair left no supported content"]
+        elif sid in still_open:
+            problem = still_open[sid]
+        if problem and sid not in material:
+            outcome.warnings.append(f"'{section.heading}': repair of code findings caused a new issue; kept as written.")
+            continue
+        if problem:
+            outcome.unresolved[sid] = problem
+        by_id[sid] = section
 
     outcome.repaired_ids = to_repair
     outcome.sections = [by_id[section.task_id] for section in sections]
@@ -228,6 +259,8 @@ def review_messages(
         request_block(request_text),
         requested_items_block(analysis, covered),
         assumptions_block(analysis),
+        conflicts_block(analysis, request_text),
+        derived_facts_block(request_text),
         f"Other sections of the document (not shown): {', '.join(others)}" if others else None,
         f"Sections to review:\n{sections_text}",
     )
@@ -257,6 +290,8 @@ def _repair(
         request_block(request_text),
         requested_items_block(analysis, section.covers),
         assumptions_block(analysis),
+        conflicts_block(analysis, request_text),
+        derived_facts_block(request_text),
         f"Current section {section.task_id}: {section_json(section)}",
         "Issues to fix:\n" + "\n".join(f"- {problem}" for problem in problems),
     )

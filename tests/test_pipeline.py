@@ -137,7 +137,7 @@ def test_unrequested_section_left_empty_by_repair_makes_the_run_partial_not_fail
     """Regression for live demo 2: an extra 'Conclusion' (covering nothing) was required by default."""
     conclusion = {"id": "T3", "tool": "write_section", "title": "Conclusion", "purpose": "Wrap up"}
     analysis = {**ANALYSIS, "tasks": [*ANALYSIS["tasks"], conclusion]}
-    restated = {"paragraphs": ["The team reviewed launch readiness and agreed actions."], "items": []}
+    restated = {"paragraphs": ["Priya will update the launch checklist by Friday."], "items": []}
     emptied = {"paragraphs": [], "items": []}
 
     run = run_pipeline([analysis, SUMMARY, TABLE, restated, material_issue("T3"), emptied, NO_ISSUES])
@@ -244,10 +244,9 @@ def test_single_section_too_large_to_review_fails(make_client, settings: Setting
 # --------------------------------------------------------------------------- group 9: gate and render
 
 def test_gate_failure_returns_no_link(run_pipeline) -> None:
-    unlabelled = {"paragraphs": ["The team reviewed launch readiness."],
-                  "items": [{"type": "point", "kind": "proposal", "text": "Hold a retrospective"}]}
+    placeholder = {**SUMMARY, "paragraphs": ["Priya and Omar attended Monday's product sync. [insert summary]"]}
 
-    run = run_pipeline([ANALYSIS, unlabelled, TABLE, NO_ISSUES])
+    run = run_pipeline([ANALYSIS, placeholder, TABLE, NO_ISSUES])
 
     assert run.result.http_status == 502
     assert run.result.response.message.startswith("Completeness gate failed")
@@ -256,7 +255,7 @@ def test_gate_failure_returns_no_link(run_pipeline) -> None:
 
 
 def test_render_failure_returns_no_link(run_pipeline) -> None:
-    def broken_renderer(_analysis, _sections) -> str:
+    def broken_renderer(_analysis, _sections, _notes=None) -> str:
         raise RenderError("disk full")
 
     run = run_pipeline([ANALYSIS, SUMMARY, TABLE, NO_ISSUES], renderer=broken_renderer)

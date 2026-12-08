@@ -652,3 +652,127 @@ When the Groq free daily quota ran out, the 429 was treated like the per-minute 
 ## UI: professional tech-stack answer
 
 "How were you built?", "tech stack", "which model" now answer with a structured reply: tech stack (FastAPI, Groq gpt-oss-120b in JSON mode, Pydantic v2, python-docx, pydantic-settings, plain JS, pytest), the request flow and the guardrails. Every line was checked against the code. It says "130+ tests" so it stays true as tests are added.
+
+## Fix: facts dropped, unsupported paragraphs, an untrue Assumptions line and formatting (7 Dec 2026)
+
+A live run of a library book-tracking proposal (Green Valley School, project lead Anita Rao) passed every
+check but: left out "Anita Rao"; stated invented claims in paragraphs ("the library currently lacks a
+digital system ... staff manually check shelves"); ended with "No planning assumptions were needed; all
+content is based on the request"; repeated the heading as a bullet ("Background"); printed
+"Budget: ₹40,000 — Value: ₹40,000"; and labelled risks "Proposed". All six were reproduced offline by
+replaying that output through grounding, gate and rendering: 0 warnings, 0 gate failures.
+
+**Root causes:** grounding only checked that what the document says is in the request, never the
+reverse (`analysis.facts` was extracted but unused); paragraphs were never grounded, only items, and the
+review's `unsupported_fact` covered names/dates/numbers, not claims about the current situation; the
+Assumptions line was a constant; nothing compared an item with its heading or a value with its text;
+labels were the model's choice and there was no "risk" type; nothing checked a request's own dates for
+contradictions.
+
+**Fixes (code first, prompts second):**
+- Request-facts checklist (`facts.request_facts`): names (capitalised runs not starting a sentence, not
+  months, not a label before a number such as "Phase 1"), numbers, dates and amounts; "eight" matches
+  "8". A missing fact is added to any repair of the section sharing most words with it; if still missing,
+  the request sentence is shown verbatim under "Key details from the request" with a warning.
+- Paragraph grounding: a sentence with fewer than `PARAGRAPH_SUPPORT_THRESHOLD` (0.5) of its content
+  words in the request, and at least 3 unsupported words, is unsupported. It is added to any repair the
+  reviewer asks for; what is still unsupported is removed, listed in warnings and under "Removed" in the
+  Assumptions section. A section left empty gets the "to be confirmed" note (partial), never a failure.
+- Code findings never add LLM calls: they ride along with repairs the reviewer already triggers. (First
+  version repaired them separately; it broke 12 existing scripted tests by adding calls, and cost quota.)
+- Assumptions section built from content: assumptions, labelled suggestions per section, "To be
+  confirmed" fields, removed sentences; the "nothing was added" line only when true.
+- A bullet that only repeats its heading is dropped before grounding (so the section isn't "emptied").
+- A value already in the item's text is hidden.
+- New item type "risk"; a suggested risk (type "risk", or an untyped point in a "Risks" section) is
+  always "Potential". Mitigations are "action" items and keep "Proposed".
+- Minutes: discussion points and risks are records too (must quote the request) unless the user asked
+  for suggestions or recommendations.
+- Contradictory dates: the planner extracts dated phases (`schedule`); code checks a phase doesn't end
+  before it starts or start before a phase it depends on ends, using only dates in the request. A conflict
+  is shown at the top of the document, given to writer/reviewer/repair, and makes the run partial.
+- Prompts: use the named person for a role; paragraphs only restate the request; risks are type "risk";
+  the reviewer flags unstated claims about the current situation, problems, causes or benefits.
+
+- **Rejected:** labelling unsupported sentences "Proposed" (a false claim about the present stays false
+  with a label); failing the run on code findings (the repair limit of 3 would turn ordinary proposals into
+  failed runs); a separate "Key details" section (would break "use exactly these sections").
+- **Tests:** 136 → 158 (22 in `tests/test_regressions_dec2026.py`). One existing test input changed:
+  the gate test's unlabelled item is now a "task", because an invented "point" in minutes is now removed
+  before the gate. Test renderers take the new `notes` argument.
+- **Known:** `test_required_task_skipped_for_time_fails_the_run` failed once in about 90 runs: it allows
+  only a 1-second real-clock margin. It is unrelated to this change and was left as is.
+
+> **Q: Why a word-overlap score instead of asking the LLM whether a sentence is supported?**
+> A: It is deterministic, free and testable, and the threshold is one setting. It can't understand meaning,
+> so it is paired with the reviewer prompt; and nothing it removes is hidden: it is listed in the document.
+
+## Fix: code findings start repairs; goals, dates, meta text and labels (7 Dec 2026, second round)
+
+A review of the first round's live runs found what the ride-along design left open: a code finding was
+repaired only when the reviewer also flagged that section, so T1's "Anita Rao" reached the document only
+through the "Key details" fallback; a stated goal came back as a "Proposed" suggestion padded with
+benefits; a launch was scheduled after the end of an 8-week project; sentences described the document
+("This proposal outlines…"); and N2 failed at the gate on one unlabelled suggestion the reviewer rated
+minor.
+
+**Fixes:**
+- Code findings start repairs on their own, within `MAX_REPAIR_SECTIONS` (3). Reviewer-flagged sections
+  take the slots first (an unrepaired material issue fails the run), then code-only ones. A code-only
+  repair never fails the run: if the call fails, empties the section or the verification flags it, the
+  original is kept with a warning and code's fallbacks apply (remove sentences, "Key details", labels).
+  This supersedes the first round's "ride along only" choice, at the cost of up to 3 extra calls.
+- Stated goals are records: the rule now says goals, objectives, scope and constraints the request states
+  are records. In code, a suggestion that restates one request sentence (shares at least 3 words, at most
+  1 new word) becomes a record quoting it; one that restates it but adds 2 or more new words is sent to
+  repair.
+- Derived end date: one start-date sentence + one duration ("8 weeks", "five working days") gives an end
+  date (5 January 2027 + 8 weeks = 2 March 2027), stated to the writer, reviewer and repair. A date after
+  it is sent to repair; if it remains, warning + partial. Two durations or two start dates: no end date.
+- No meta text: a rule, plus a code check (patterns "this proposal outlines…", "Define the…" at the start,
+  "the request", "as requested"; or 70% of a sentence's own words copied from the task purpose). Flagged
+  sentences go to repair; survivors are removed with a warning. Short intros ("The phases below are
+  proposed.") are allowed; "the following" and "below/above" patterns were dropped as too broad.
+- A suggestion still unlabelled after repair is labelled "Proposed" with a warning; the gate stays as the
+  backstop.
+- Reliability: empty paragraph strings are dropped instead of failing the reply; CONTENT_RULES lists the
+  exact item types from the schema; `LLM_TEMPERATURE` exists but is unset (provider default).
+- Bug: `parse_date` read words starting with "d" (e.g. "date") as dates and raised ValueError on
+  "Start date: 5 January 2027". Fixed by checking only the code's own date readings.
+
+- **Rejected:** temperature 0.2 by default (try only if failed attempts stay high on 120b); failing the
+  run when a code-only repair goes wrong (the fallbacks are safer than no document).
+- **Tests:** 158 → 178 (19 in `tests/test_code_findings.py`, 1 gate unit test in `test_grounding.py`;
+  the ride-along test was rewritten to check the repair order). Existing test texts that the new checks
+  flagged were changed, never assertions: the sample summary now restates the request; the gate test uses
+  placeholder text (an unlabelled suggestion is now auto-labelled); two plan-limit sections no longer
+  start with "This section sets out".
+
+## Fix: 120b live run findings: no requested items, inexact quotes, owners, labels (7 Dec 2026, third round)
+
+The first gpt-oss-120b batch: T1 and T2 succeeded; T3 failed. The analyzer listed no requested items for
+T3 (on 20b it had treated the phases as requested), so every task was optional and the completeness
+check failed ("No required section kept substantive content") although sections had content. A record
+"Phase 2 depends on Phase 1 being finished." was also removed, only because its quote was not one exact
+run of the request. T1 showed owners "Project lead: Anita Rao", "Potential: Potential budget overruns",
+"To be confirmed" owner/due on the budget figure and a risk, and lowercase item text in T2.
+
+**Fixes:**
+- Completeness: when no section was required, the run succeeds if at least one section keeps content.
+  A date conflict still makes the run partial with the note at the top (tested together).
+- Quotes: a record's quote or text is also supported when all its content words appear in the same
+  order within one clause of one request sentence (clauses end at , ; : and "but"), with the same
+  negations. Reordered words, an added or dropped "not"/"no", and words joined across sentences fail.
+- Owners: proposals (T1's timeline steps and mitigations) carry their owner inside the labelled
+  suggestion ("Proposed" in the Basis column or before the bullet), so they are never records. A record's
+  owner must be named in the request sentence the record comes from; otherwise it shows as
+  "Name (Proposed)" with a warning. The role prefix is removed ("Project lead: Anita Rao" → "Anita Rao").
+- Fields that don't apply (owner/due on a figure or risk, owner/value on a decision, all three on an
+  attendee) are left empty instead of "To be confirmed", unless the request states them.
+- Rendering: a leading repeat of the label is dropped; the first letter is capitalised unless the first
+  word is mixed case ("iPhone").
+
+- **Rejected:** "To be confirmed" for unassigned record owners in minutes (the instruction is that
+  unassigned owners show as Proposed, so the reader sees it is a suggestion); fixing owners in the
+  prompt only (the model's format varies by run, so code normalises it).
+- **Tests:** 178 → 189 (11 in `tests/test_regressions_120b.py`).

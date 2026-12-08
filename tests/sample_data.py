@@ -25,7 +25,7 @@ ANALYSIS = {
 }
 
 SUMMARY = {
-    "paragraphs": ["The team reviewed launch readiness."],
+    "paragraphs": ["Priya and Omar attended Monday's product sync."],
     "items": [{"type": "decision", "kind": "record", "text": "Delay the launch to March 3",
                "source_quote": "We decided to delay the launch to March 3"}],
 }

@@ -55,7 +55,10 @@ document of this type needs when the request supplies their content (e.g. meetin
 date and attendees for meeting minutes), as tasks with empty covers and required=false, but only while the plan stays within \
 {max_tasks} tasks. For planning documents you may add a "Potential Risks & Suggested Mitigations" \
 section based on the request's context (required=false unless the user asked for risks). Do not plan \
-a title page or an assumptions section; they are added automatically."""
+a title page or an assumptions section; they are added automatically.
+8. schedule: each phase or stage the request gives dates or dependencies for: name, start and end \
+copied exactly as written (null when not given), and depends_on with the names of the phases that must \
+finish first. Leave it empty when the request states no dated phases."""
 
 REPLAN_PROMPT = """You are fixing a document plan that failed validation. Return a corrected task list \
 of {min_tasks}-{max_tasks} tasks (ids T1, T2, ...) in document order, using only these tools:

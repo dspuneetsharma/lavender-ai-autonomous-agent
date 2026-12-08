@@ -9,8 +9,23 @@ from app.agent.executor import TaskOutcome, execute_plan
 from app.agent.planner import PlanRejected, analyze, finalize_plan
 from app.agent.review import ReviewIncomplete, review_and_repair
 from app.config import Settings
-from app.docx_builder import RenderError
-from app.grounding import check_completeness, check_gate, ground_sections, remove_duplicate_records
+from app.docx_builder import DocumentNotes, RenderError
+from app.facts import derived_end_date
+from app.grounding import (
+    CodeFindings,
+    check_completeness,
+    check_gate,
+    collect_code_findings,
+    describe_late_date,
+    ground_sections,
+    label_unlabelled,
+    late_dates,
+    missing_request_facts,
+    remove_duplicate_records,
+    remove_meta_sentences,
+    remove_unsupported_sentences,
+    schedule_conflicts,
+)
 from app.guardrails import InputRejected, screen_request
 from app.llm import DailyLimitReached, LLMClient, LLMError, RequestBudget
 from app.schemas import (
@@ -44,7 +59,7 @@ CODE_STEPS = (
 class Renderer(Protocol):
     """Builds the document and returns its file name; raises RenderError if it cannot."""
 
-    def __call__(self, analysis: Analysis, sections: Sequence[Section]) -> str: ...
+    def __call__(self, analysis: Analysis, sections: Sequence[Section], notes: DocumentNotes) -> str: ...
 
 
 @dataclass
@@ -127,6 +142,10 @@ class AgentPipeline:
         except (PlanRejected, LLMError) as exc:
             raise _StepFailed(f"Could not build a valid plan: {exc.reason}") from exc
         run.analysis = analysis
+        conflicts = schedule_conflicts(analysis, request_text)
+        for conflict in conflicts:
+            run.warnings.append(f"Conflict in the request: {conflict}")
+            run.partial_reasons.append(f"The request contradicts itself: {conflict}")
 
         outcomes = execute_plan(plan, analysis, request_text, client, budget, settings)
         run.task_reports = [_task_report(outcome) for outcome in outcomes]
@@ -140,11 +159,18 @@ class AgentPipeline:
         if completeness.failures:
             run.step("ground", "failed", completeness.failures[0])
             raise _StepFailed(" ".join(completeness.failures))
-        run.step("ground", "done")
 
-        sections = self._review(run, completeness.sections, plan, analysis, request_text)
+        findings = collect_code_findings(
+            completeness.sections, analysis, plan, request_text, settings.paragraph_support_threshold
+        )
+        run.step("ground", "done", findings.summary())
+
+        sections = self._review(run, completeness.sections, plan, analysis, request_text, findings.issues)
         sections, duplicate_warnings = remove_duplicate_records(sections)
         run.warnings.extend(duplicate_warnings)
+        sections, notes = self._apply_code_fallbacks(
+            run, sections, analysis, plan, request_text, conflicts, findings
+        )
 
         gate_failures = check_gate(sections, analysis)
         if gate_failures:
@@ -153,7 +179,7 @@ class AgentPipeline:
         run.step("gate", "done")
 
         try:
-            document_name = self._renderer(analysis, sections)
+            document_name = self._renderer(analysis, sections, notes)
         except RenderError as exc:
             logger.warning("Rendering failed: %s", exc)
             run.step("render", "failed", str(exc))
@@ -175,13 +201,78 @@ class AgentPipeline:
                 run.warnings.append(f"Optional section '{outcome.task.title}' omitted: {outcome.detail}")
         return [outcome.section for outcome in outcomes if outcome.section is not None]
 
+    def _apply_code_fallbacks(
+        self,
+        run: _Run,
+        sections: list[Section],
+        analysis: Analysis,
+        plan: Plan,
+        request_text: str,
+        conflicts: list[str],
+        findings: CodeFindings,
+    ) -> tuple[list[Section], DocumentNotes]:
+        """After repair, code fixes what is still wrong; nothing is dropped silently.
+
+        Meta sentences are removed (warning); unsupported sentences are removed (warning and listed in the
+        document); unlabelled suggestions become "Proposed" (warning); dates after the derived end date make
+        the run partial; request facts still missing are shown verbatim under "Key details".
+        """
+        purposes = {task.id: task.purpose for task in plan.tasks}
+        meta = remove_meta_sentences(sections, purposes, request_text)
+        for heading, sentence in meta.removed:
+            run.warnings.append(f"'{heading}': removed a sentence about the document, not the subject: '{sentence}'")
+        removal = remove_unsupported_sentences(
+            meta.sections, request_text, self._settings.paragraph_support_threshold
+        )
+        for heading, sentence in removal.removed:
+            run.warnings.append(f"'{heading}': removed a sentence not supported by the request: '{sentence}'")
+        for heading in [*meta.emptied_headings, *removal.emptied_headings]:
+            run.partial_reasons.append(f"'{heading}' had no content supported by the request.")
+        drafted = sum(len(found) for found in findings.unsupported.values())
+        if drafted or removal.removed:
+            run.warnings.append(
+                f"Paragraph check: {drafted} unsupported sentence(s) in the draft; "
+                f"{len(removal.removed)} still unsupported after review and removed."
+            )
+        drafted_meta = sum(len(found) for found in findings.meta.values())
+        if drafted_meta or meta.removed:
+            run.warnings.append(
+                f"Meta check: {drafted_meta} sentence(s) about the document in the draft; "
+                f"{len(meta.removed)} still there after review and removed."
+            )
+
+        sections, label_warnings = label_unlabelled(removal.sections)
+        run.warnings.extend(label_warnings)
+
+        end = derived_end_date(request_text)
+        for entry in late_dates(sections, end):
+            assert end is not None
+            run.warnings.append(f"Date after the end derived from the request: {describe_late_date(entry, end)}")
+            run.partial_reasons.append(f"'{entry.heading}' has a date after the end derived from the request.")
+
+        still_missing = missing_request_facts(request_text, analysis.title, sections)
+        for fact in still_missing:
+            run.warnings.append(f"'{fact.text}' from the request was added under 'Key details from the request'.")
+        key_details = tuple(dict.fromkeys(fact.sentence for fact in still_missing))
+        notes = DocumentNotes(
+            conflicts=tuple(conflicts), key_details=key_details, removed_sentences=tuple(removal.removed)
+        )
+        return sections, notes
+
     def _review(
-        self, run: _Run, sections: list[Section], plan: Plan, analysis: Analysis, request_text: str
+        self,
+        run: _Run,
+        sections: list[Section],
+        plan: Plan,
+        analysis: Analysis,
+        request_text: str,
+        code_issues: dict[str, list[str]],
     ) -> list[Section]:
         """Mandatory review; unresolved material issues fail required sections and drop optional ones."""
         try:
             review = review_and_repair(
-                sections, plan, analysis, request_text, self._client, run.budget, self._settings
+                sections, plan, analysis, request_text, self._client, run.budget, self._settings,
+                code_issues,
             )
         except ReviewIncomplete as exc:
             run.step("review", "failed", exc.reason)
