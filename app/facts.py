@@ -66,17 +66,6 @@ class FactSource:
         meaningful = [token for token in tokenize(value) if not (token and token <= _CONNECTORS)]
         return bool(meaningful) and all(token & self.readings for token in meaningful)
 
-    def supports_quote(self, quote: str) -> bool:
-        """True if the quote appears in the request as one run of tokens, allowing format differences."""
-        needle = tokenize(quote)
-        if not needle:
-            return False
-        last_start = len(self.tokens) - len(needle)
-        return any(
-            all(wanted & found for wanted, found in zip(needle, self.tokens[start:]))
-            for start in range(last_start + 1)
-        )
-
 
 def tokenize(text: str) -> list[Token]:
     """Split text into word tokens and canonical fact tokens (t=time, d=date, n=number)."""
@@ -251,14 +240,25 @@ _NOT_NAMES = frozenset(
 _WORD_SPAN = re.compile(r"[^\W_]+")
 
 
+# Words that label a number ("Phase 1", "Week 3"), so the word after it is not what the number counts.
+_NUMBER_LABELS = frozenset("phase week step stage day room level version part section item no number".split())
+# The counted noun may follow its number after at most this many words ("3 student volunteers").
+_MAX_COUNT_GAP = 1
+
+
 @dataclass(frozen=True)
 class RequestFact:
-    """A name, number, date, time or amount the request states, and the sentence it comes from."""
+    """A name, number, date, time or amount the request states, and the sentence it comes from.
+
+    `counted`: a number with the noun it counts ("3 volunteers"); it is only mentioned where the noun
+    follows the number, so "Weeks 3-5" or a "volunteer team" elsewhere don't count as "3 volunteers".
+    """
 
     text: str
     sentence: str
     tokens: tuple[Token, ...]
     is_name: bool
+    counted: bool = False
 
 
 def request_facts(request_text: str) -> list[RequestFact]:
@@ -268,11 +268,12 @@ def request_facts(request_text: str) -> list[RequestFact]:
     facts: list[RequestFact] = []
     seen: set[tuple[Token, ...]] = set()
     for sentence in split_sentences(request_text):
-        for text, is_name in [*_names(sentence), *_values(sentence)]:
+        found = [(text, True, False) for text, _ in _names(sentence)] + _values(sentence)
+        for text, is_name, counted in found:
             tokens = tuple(_stemmed(t) for t in tokenize(text))
             if tokens and tokens not in seen:
                 seen.add(tokens)
-                facts.append(RequestFact(text=text, sentence=sentence, tokens=tokens, is_name=is_name))
+                facts.append(RequestFact(text, sentence, tokens, is_name=is_name, counted=counted))
     return facts
 
 
@@ -284,6 +285,12 @@ def missing_facts(facts: list[RequestFact], document_text: str) -> list[RequestF
 
 
 def _mentioned(fact: RequestFact, document: list[Token], readings: frozenset[str]) -> bool:
+    if fact.counted:
+        number, noun = fact.tokens[0], fact.tokens[-1]
+        return any(
+            number & token and any(noun & later for later in document[index + 1 : index + 2 + _MAX_COUNT_GAP])
+            for index, token in enumerate(document)
+        )
     if not fact.is_name:
         return all(token & readings for token in fact.tokens)
     size = len(fact.tokens)
@@ -294,14 +301,19 @@ def _mentioned(fact: RequestFact, document: list[Token], readings: frozenset[str
 
 
 def _names(sentence: str) -> list[tuple[str, bool]]:
-    """Runs of capitalised words separated only by spaces, skipping the sentence's first word."""
+    return [(sentence[start:end], True) for start, end in name_spans(sentence)]
+
+
+def name_spans(sentence: str) -> list[tuple[int, int]]:
+    """Runs of capitalised words separated only by spaces, skipping the sentence's first word, as
+    (start, end) positions. A capitalised word before a number ("Phase 1") is a label, not a name."""
     spans = list(_WORD_SPAN.finditer(sentence))
-    names: list[tuple[str, bool]] = []
+    names: list[tuple[int, int]] = []
     run: list[re.Match[str]] = []
 
     def close() -> None:
         if run:
-            names.append((sentence[run[0].start() : run[-1].end()], True))
+            names.append((run[0].start(), run[-1].end()))
             run.clear()
 
     for index, span in enumerate(spans):
@@ -325,9 +337,39 @@ def _names(sentence: str) -> list[tuple[str, bool]]:
     return names
 
 
-def _values(sentence: str) -> list[tuple[str, bool]]:
+def _values(sentence: str) -> list[tuple[str, bool, bool]]:
+    """(text, is_name=False, counted) for every value; a plain number takes the noun it counts, if any."""
     text = _HYPHENATED.sub(" ", normalize_text(sentence))
-    return [(match.group(), False) for match in _FACT.finditer(text)]
+    values: list[tuple[str, bool, bool]] = []
+    for match in _FACT.finditer(text):
+        noun = _counted_noun(text, match) if match.group("number") and not match.group("scale") else None
+        values.append((f"{match.group()} {noun}", False, True) if noun else (match.group(), False, False))
+    return values
+
+
+def _counted_noun(text: str, match: re.Match[str]) -> str | None:
+    """The word a number counts: "3 volunteers", "8 weeks". None after a label ("Phase 1 runs"), for a
+    year, or when the next word is not a noun-like word (a stopword, month, connector or another number)."""
+    before = _WORD_SPAN.findall(text[: match.start()])
+    if (before and before[-1] in _NUMBER_LABELS) or re.fullmatch(r"(?:19|20)\d{2}", match.group()):
+        return None
+    following = re.match(r"\s+([^\W\d_]{3,})", text[match.end():])
+    if following is None:
+        return None
+    word = following.group(1)
+    if word in _STOPWORDS or word in _CONNECTORS or word in _NOT_NAMES or word in _RANGE_WORDS:
+        return None
+    return word
+
+
+def value_spans(text: str) -> list[tuple[int, int, tuple[Token, ...]]]:
+    """Every number, date, time or amount in the text: (start, end, canonical tokens).
+
+    Positions refer to the original text, so a caller can mark the exact value.
+    """
+    lowered = "".join(char.lower() if len(char.lower()) == 1 else char for char in text)
+    lowered = _HYPHENATED.sub(" ", lowered)  # same length: one character becomes one space
+    return [(m.start(), m.end(), tuple(_fact_tokens(m))) for m in _FACT.finditer(lowered)]
 
 
 # --------------------------------------------------------------------------- calendar dates and durations

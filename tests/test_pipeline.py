@@ -1,24 +1,29 @@
-"""End-to-end pipeline behaviour with FakeLLM (plan groups 1, 2, 3, 8 and 9)."""
+"""End-to-end pipeline behaviour with FakeLLM: analyze → draft → review and revise → code checks → render.
 
+Offline tests prove the control flow, the prompts sent and the code rules. Whether the model writes good
+content, and how long a real run takes, only live runs can show.
+"""
+
+import logging
+import re
 from typing import get_args
 
-import pytest
 from docx import Document
 
-from app.agent.review import REVIEW_PROMPT, ReviewIncomplete, review_and_repair
-from app.config import Settings
+from app.agent.prompting import STYLE_GUIDE, SYSTEM_PROMPT
 from app.docx_builder import DocxRenderer, RenderError
-from app.llm import RateLimited, RequestBudget, estimate_prompt_tokens
-from app.schemas import Analysis, Plan, ProposalLabel, Section
+from app.llm import RateLimited
+from app.schemas import ProposalLabel
 from sample_data import (
     ANALYSIS,
+    DRAFT,
     INJECTION,
     MINUTES_REQUEST,
-    NO_ISSUES,
+    NO_CHANGES,
     OFF_TOPIC,
     SUMMARY,
     TABLE,
-    material_issue,
+    revision,
 )
 
 BAD = "not json"
@@ -28,7 +33,12 @@ def _step(run, step_id: str):
     return next(report for report in run.result.response.plan if report.id == step_id)
 
 
-# --------------------------------------------------------------------------- group 1: screening
+def _lines(path) -> list[str]:
+    return [f"[{p.style.name}] {p.text}" for p in Document(str(path)).paragraphs if p.text.strip()]
+
+
+# --------------------------------------------------------------------------- screening
+
 
 def test_injection_is_refused_with_zero_llm_calls(run_pipeline) -> None:
     run = run_pipeline([], request=INJECTION)
@@ -49,218 +59,211 @@ def test_off_topic_request_makes_exactly_one_call_and_no_document(run_pipeline) 
 
 # --------------------------------------------------------------------------- success path
 
-def test_success_runs_analyze_tasks_and_one_review(run_pipeline) -> None:
-    run = run_pipeline([ANALYSIS, SUMMARY, TABLE, NO_ISSUES])
+
+def test_success_makes_three_calls_analyze_draft_and_revise(run_pipeline) -> None:
+    run = run_pipeline([ANALYSIS, DRAFT, NO_CHANGES])
 
     assert run.result.http_status == 200
     assert run.result.response.status == "success"
-    assert len(run.fake.requests) == 4
-    assert [s.heading for s in run.rendered[0]] == ["Summary", "Action Items"]
-    assert run.result.response.usage.llm_calls == 4
+    assert run.result.response.usage.llm_calls == 3
+    # The code-built Assumptions section comes last, after the planned sections.
+    assert [s.heading for s in run.rendered[0]] == ["Summary", "Action Items", "Assumptions"]
+    assert [(r.id, r.status) for r in run.result.response.plan] == [
+        ("S1", "done"), ("S2", "done"), ("draft", "done"), ("revise", "done"), ("check", "done"),
+        ("render", "done")]
+    assert run.result.response.warnings == []
 
 
-# --------------------------------------------------------------------------- group 2: plan validation
+def test_every_call_starts_with_the_same_system_prompt_and_request(run_pipeline) -> None:
+    """The shared prefix lets the provider's prompt cache serve it on the second and third call."""
+    run = run_pipeline([ANALYSIS, DRAFT, NO_CHANGES])
 
-def test_invalid_plan_is_replanned_once_then_fails(run_pipeline) -> None:
-    bad_tasks = [{"id": "T1", "tool": "send_email", "title": "x", "purpose": "x", "covers": ["R1", "R2"]}]
+    prefixes = [request[:2] for request in run.fake.requests]
+    assert prefixes[0] == prefixes[1] == prefixes[2]
+    assert prefixes[0][0]["content"] == SYSTEM_PROMPT
+    assert MINUTES_REQUEST in prefixes[0][1]["content"]
+    steps = [request[2]["content"][:11] for request in run.fake.requests]
+    assert steps == ["Step 1 of 3", "Step 2 of 3", "Step 3 of 3"]
 
-    run = run_pipeline([{**ANALYSIS, "tasks": bad_tasks}, {"tasks": bad_tasks}])
+
+def test_the_draft_call_sees_the_whole_outline(run_pipeline) -> None:
+    run = run_pipeline([ANALYSIS, DRAFT, NO_CHANGES])
+    prompt = run.fake.requests[1][-1]["content"]
+
+    assert "Write every section of the outline in one JSON reply" in prompt
+    assert '"outline":[{"id":"S1","title":"Summary","covers":["R1"],"table":false},' in prompt
+    assert '{"id":"S2","title":"Action Items","covers":["R2"],"table":true}' in prompt
+
+
+def test_style_guide_has_at_most_ten_rules_and_names_exactly_the_schema_labels() -> None:
+    rules = re.findall(r"^\d+\. ", STYLE_GUIDE, flags=re.MULTILINE)
+    named = set(re.findall(r'"(Proposed|Recommended|Potential|Illustrative|[A-Z][a-z]+)"', STYLE_GUIDE))
+
+    assert len(rules) <= 10
+    assert set(get_args(ProposalLabel)) <= named
+
+
+# --------------------------------------------------------------------------- review and revise
+
+
+def test_revise_gets_the_draft_and_code_notes_and_replaces_only_changed_sections(run_pipeline) -> None:
+    invented = {**SUMMARY, "paragraphs": ["The launch slipped because the vendor missed three deliveries."]}
+    fixed = {**SUMMARY, "paragraphs": ["Priya and Omar attended Monday's product sync."]}
+
+    run = run_pipeline([ANALYSIS, {"sections": [invented, TABLE]}, revision(fixed)])
+    prompt = run.fake.requests[2][-1]["content"]
+
+    assert "Draft:\n" in prompt and "vendor missed three deliveries" in prompt
+    assert '- S1: "The launch slipped because the vendor missed three deliveries." is mostly not in the ' \
+           "request" in prompt  # a code note: advisory, nothing removed by code
+    assert 'never mentions "Omar"' in prompt  # the request fact the draft dropped
+    assert run.rendered[0][0].paragraphs == ["Priya and Omar attended Monday's product sync."]
+    assert run.rendered[0][1].table.rows[0].owner == "Priya"  # untouched section kept as drafted
+    assert _step(run, "revise").detail.endswith("sections changed: S1")
+
+
+def test_a_failed_review_keeps_the_draft_and_makes_the_run_partial(run_pipeline) -> None:
+    run = run_pipeline([ANALYSIS, DRAFT, BAD, BAD])
+
+    assert run.result.http_status == 200
+    assert run.result.response.status == "partial"
+    assert run.rendered[0][0].paragraphs == SUMMARY["paragraphs"]
+    assert any("review step could not run" in w for w in run.result.response.warnings)
+    assert _step(run, "revise").status == "failed"
+
+
+def test_a_section_id_the_draft_does_not_have_is_ignored(run_pipeline) -> None:
+    run = run_pipeline([ANALYSIS, DRAFT, revision({"id": "S9", "paragraphs": ["Stray"]})])
+
+    assert run.result.response.status == "success"
+    assert "The review returned an unknown section S9; it was ignored." in run.result.response.warnings
+
+
+def test_a_section_missing_from_the_draft_is_asked_for_once(run_pipeline) -> None:
+    run = run_pipeline([ANALYSIS, {"sections": [SUMMARY]}, DRAFT, NO_CHANGES])
+
+    assert "sections missing from the reply: S2" in run.fake.requests[2][-1]["content"]
+    assert run.result.response.status == "success"
+
+
+# --------------------------------------------------------------------------- hard rules end to end
+
+
+def test_an_invented_date_in_an_unlabelled_item_is_marked_not_removed(run_pipeline) -> None:
+    invented = {**SUMMARY, "items": [{"text": "Delay the launch to March 3"},
+                                     {"text": "Hold a retrospective on 12 March"}]}
+
+    run = run_pipeline([ANALYSIS, {"sections": [invented, TABLE]}, NO_CHANGES])
+    items = run.rendered[0][0].items
+
+    assert [(item.text, item.label) for item in items] == [
+        ("Delay the launch to March 3", None),
+        ("Hold a retrospective on 12 March (to be confirmed)", "Proposed")]
+    assert run.result.response.status == "success"
+    assert any("'12 March', which the request doesn't; marked to be confirmed" in w
+               for w in run.result.response.warnings)
+
+
+def test_a_required_section_still_empty_after_review_fails_with_no_link(run_pipeline) -> None:
+    empty = {"id": "S2", "paragraphs": []}
+
+    run = run_pipeline([ANALYSIS, {"sections": [SUMMARY, empty]}, NO_CHANGES])
 
     assert run.result.http_status == 502
-    assert run.result.response.message.startswith("Could not build a valid plan")
-    assert "unknown tool 'send_email'" in run.fake.requests[1][-1]["content"]
-    assert len(run.fake.requests) == 2
+    assert run.result.response.status == "failed"
+    assert "R2 ('Action items table') is still missing after review" in run.result.response.message
+    assert run.rendered == []
 
 
-def test_llm_optional_task_covering_a_requested_item_is_run_as_required(run_pipeline) -> None:
-    optional_summary = {**ANALYSIS["tasks"][0], "required": False}
-    analysis = {**ANALYSIS, "tasks": [optional_summary, ANALYSIS["tasks"][1]]}
+def test_an_empty_required_section_with_no_source_facts_gets_a_note_and_is_partial(run_pipeline) -> None:
+    analysis = {**ANALYSIS, "missing_info": [{"item_id": "R2", "detail": "No actions were given"}]}
 
-    run = run_pipeline([analysis, BAD, BAD, BAD])
+    run = run_pipeline([analysis, {"sections": [SUMMARY, {"id": "S2"}]}, NO_CHANGES])
+
+    assert run.result.response.status == "partial"
+    assert run.rendered[0][1].missing_source_note.startswith("No information for 'Action Items'")
+
+
+def test_an_empty_optional_section_is_dropped_and_the_run_is_partial(run_pipeline) -> None:
+    analysis = {**ANALYSIS, "outline": [*ANALYSIS["outline"], {"title": "Attendees"}]}
+
+    run = run_pipeline([analysis, {"sections": [SUMMARY, TABLE, {"id": "S3"}]}, NO_CHANGES])
+
+    assert run.result.response.status == "partial"
+    assert [s.heading for s in run.rendered[0]] == ["Summary", "Action Items", "Assumptions"]
+    assert _step(run, "S3").status == "skipped"
+
+
+def test_a_planned_assumptions_section_is_not_rendered_twice(run_pipeline, settings) -> None:
+    analysis = {**ANALYSIS, "requested_items": [*ANALYSIS["requested_items"],
+                                                {"id": "R3", "description": "Assumptions"}],
+                "outline": [*ANALYSIS["outline"], {"title": "Assumptions", "covers": ["R3"]}]}
+
+    run = run_pipeline([analysis, DRAFT, NO_CHANGES], renderer=DocxRenderer(settings.output_dir))
+    headings = [line for line in _lines(settings.output_dir / run.result.document_name)
+                if line.startswith("[Heading 1]")]
+
+    assert headings == ["[Heading 1] Summary", "[Heading 1] Action Items", "[Heading 1] Assumptions"]
+
+
+# --------------------------------------------------------------------------- failures
+
+
+def test_a_draft_that_cannot_be_produced_fails_the_run_with_no_link(run_pipeline) -> None:
+    run = run_pipeline([ANALYSIS, BAD, BAD])
 
     assert run.result.http_status == 502
-    assert run.result.response.message.startswith("Required task T1 'Summary' failed")
-
-
-# --------------------------------------------------------------------------- group 3: task outcomes
-
-def test_dependent_task_prompt_contains_the_prerequisite_output(run_pipeline) -> None:
-    run = run_pipeline([ANALYSIS, SUMMARY, TABLE, NO_ISSUES])
-
-    assert "Delay the launch to March 3" in run.fake.requests[2][-1]["content"]
-
-
-def test_required_task_failure_fails_the_run_with_no_link(run_pipeline) -> None:
-    run = run_pipeline([ANALYSIS, BAD, BAD, BAD])
-
-    assert run.result.http_status == 502
-    assert run.result.document_name is None
-    assert [(r.id, r.status) for r in run.result.response.plan[:2]] == [("T1", "failed"), ("T2", "skipped")]
+    assert run.result.response.message.startswith("Could not draft the document")
+    assert _step(run, "draft").status == "failed"
+    assert run.rendered == []
 
 
 def test_daily_limit_mid_run_stops_with_429_and_a_clear_message(run_pipeline) -> None:
-    run = run_pipeline([ANALYSIS, RateLimited(600, daily=True), TABLE, NO_ISSUES])
+    run = run_pipeline([ANALYSIS, RateLimited(842.5, daily=True)])
 
     assert run.result.http_status == 429
-    assert run.result.response.status == "failed"
-    assert run.result.response.message.startswith("Today's free usage limit for the AI model has been used up.")
-    assert "about 10 minutes" in run.result.response.message
-    assert len(run.fake.requests) == 2  # no further calls after the daily limit
-    assert run.result.document_name is None
-
-
-def test_required_task_skipped_for_time_fails_the_run(run_pipeline, settings: Settings) -> None:
-    """Regression for the first live CRM failure: a required task skipped at the deadline."""
-    tight = settings.model_copy(update={"request_deadline_s": settings.llm_call_timeout_s + 1})
-
-    run = run_pipeline([ANALYSIS, SUMMARY], run_settings=tight, tokens_per_reply=5000)
-
-    assert run.result.http_status == 502
-    assert "skipped" in run.result.response.message
-    assert "not enough time left" in run.result.response.message
-    assert run.result.document_name is None
-
-
-def test_optional_task_failure_makes_the_run_partial(run_pipeline) -> None:
-    extra = {"id": "T3", "tool": "write_section", "title": "Next Steps", "purpose": "Extra",
-             "required": False}
-    analysis = {**ANALYSIS, "tasks": [*ANALYSIS["tasks"], extra]}
-
-    run = run_pipeline([analysis, SUMMARY, TABLE, BAD, BAD, BAD, NO_ISSUES])
-
-    assert run.result.http_status == 200
-    assert run.result.response.status == "partial"
-    assert "Optional section 'Next Steps' failed." in run.result.response.message
-
-
-def test_unrequested_section_left_empty_by_repair_makes_the_run_partial_not_failed(run_pipeline) -> None:
-    """Regression for live demo 2: an extra 'Conclusion' (covering nothing) was required by default."""
-    conclusion = {"id": "T3", "tool": "write_section", "title": "Conclusion", "purpose": "Wrap up"}
-    analysis = {**ANALYSIS, "tasks": [*ANALYSIS["tasks"], conclusion]}
-    restated = {"paragraphs": ["Priya will update the launch checklist by Friday."], "items": []}
-    emptied = {"paragraphs": [], "items": []}
-
-    run = run_pipeline([analysis, SUMMARY, TABLE, restated, material_issue("T3"), emptied, NO_ISSUES])
-
-    assert run.result.http_status == 200
-    assert run.result.response.status == "partial"
-    assert [s.heading for s in run.rendered[0]] == ["Summary", "Action Items"]
-    assert "Optional section 'Conclusion' removed after review." in run.result.response.message
-
-
-def test_planned_assumptions_task_is_not_rendered_twice(run_pipeline, settings: Settings) -> None:
-    """Regression for live demo 2 attempt 3: a planned 'Assumptions' section duplicated the automatic one."""
-    assumptions_request = {"id": "R3", "description": "Labelled assumptions", "quote": "labelled assumptions"}
-    assumptions_task = {"id": "T3", "tool": "write_section", "title": "Assumptions", "purpose": "List them",
-                        "covers": ["R3"]}
-    analysis = {**ANALYSIS, "requested_items": [*ANALYSIS["requested_items"], assumptions_request],
-                "tasks": [assumptions_task, *ANALYSIS["tasks"]]}
-
-    run = run_pipeline([analysis, SUMMARY, TABLE, NO_ISSUES], renderer=DocxRenderer(settings.output_dir))
-
-    assert run.result.response.status == "success"
-    assert len(run.fake.requests) == 4  # no call was spent on the folded task
-    headings = [p.text for p in Document(str(settings.output_dir / run.result.document_name)).paragraphs
-                if p.style.name.startswith("Heading")]
-    assert headings == ["Summary", "Action Items", "Assumptions"]
-
-
-# --------------------------------------------------------------------------- group 8: review
-
-def test_material_issue_is_repaired_and_verified(run_pipeline) -> None:
-    run = run_pipeline([ANALYSIS, SUMMARY, TABLE, material_issue(), SUMMARY, NO_ISSUES])
-
-    assert run.result.response.status == "success"
-    assert _step(run, "repair").detail == "repaired T1"
-    assert len(run.fake.requests) == 6
-
-
-def test_verification_review_lists_the_other_sections(run_pipeline) -> None:
-    run = run_pipeline([ANALYSIS, SUMMARY, TABLE, material_issue(), SUMMARY, NO_ISSUES])
-
-    first_review, verification = run.fake.requests[3][-1]["content"], run.fake.requests[5][-1]["content"]
-    assert "Other sections of the document" not in first_review  # every section is shown
-    assert "Other sections of the document (not shown): Action Items" in verification
-
-
-def test_review_prompt_lists_exactly_the_schema_labels() -> None:
-    for label in get_args(ProposalLabel):
-        assert f'"{label}"' in REVIEW_PROMPT
-
-
-def test_unresolved_issue_in_a_required_section_fails(run_pipeline) -> None:
-    run = run_pipeline([ANALYSIS, SUMMARY, TABLE, material_issue(), SUMMARY, material_issue()])
-
-    assert run.result.http_status == 502
-    assert run.result.response.message.startswith("Unresolved issue in required section 'Summary'")
-
-
-def test_review_that_cannot_complete_fails_the_run(run_pipeline) -> None:
-    run = run_pipeline([ANALYSIS, SUMMARY, TABLE, BAD, BAD, BAD])
-
-    assert run.result.http_status == 502
-    assert run.result.response.message.startswith("Review could not complete")
-    assert _step(run, "review").status == "failed"
-
-
-@pytest.fixture
-def review_inputs() -> tuple[Analysis, Plan]:
-    analysis = Analysis.model_validate(ANALYSIS)
-    return analysis, Plan(tasks=analysis.tasks)
-
-
-def _long_section(task_id: str, chars: int) -> Section:
-    return Section(
-        task_id=task_id, heading=f"Section {task_id}", covers=["R1"], paragraphs=["word " * (chars // 5)]
-    )
-
-
-def test_review_chunks_keep_every_reservation_within_the_cap(
-    make_client, settings: Settings, review_inputs
-) -> None:
-    analysis, plan = review_inputs
-    sections = [_long_section(f"T{n}", 4000) for n in range(1, 5)]
-    client, fake = make_client([NO_ISSUES] * 4)
-
-    review_and_repair(sections, plan, analysis, MINUTES_REQUEST, client,
-                      RequestBudget.from_settings(settings), settings)
-
-    assert len(fake.requests) >= 2  # the sections did not fit in one review call
-    for messages in fake.requests:  # as sent, schema included
-        reserved = estimate_prompt_tokens(messages, settings) + settings.completion_tokens_task
-        assert reserved <= settings.per_call_token_cap
-
-
-def test_single_section_too_large_to_review_fails(make_client, settings: Settings, review_inputs) -> None:
-    analysis, plan = review_inputs
-    client, fake = make_client([NO_ISSUES])
-
-    with pytest.raises(ReviewIncomplete, match="too large to review"):
-        review_and_repair([_long_section("T1", 20000)], plan, analysis, MINUTES_REQUEST, client,
-                          RequestBudget.from_settings(settings), settings)
-    assert fake.requests == []
-
-
-# --------------------------------------------------------------------------- group 9: gate and render
-
-def test_gate_failure_returns_no_link(run_pipeline) -> None:
-    placeholder = {**SUMMARY, "paragraphs": ["Priya and Omar attended Monday's product sync. [insert summary]"]}
-
-    run = run_pipeline([ANALYSIS, placeholder, TABLE, NO_ISSUES])
-
-    assert run.result.http_status == 502
-    assert run.result.response.message.startswith("Completeness gate failed")
-    assert run.result.document_name is None
+    assert run.result.response.message.startswith("Today's free usage limit")
     assert run.rendered == []
 
 
 def test_render_failure_returns_no_link(run_pipeline) -> None:
-    def broken_renderer(_analysis, _sections, _notes=None) -> str:
+    def broken_renderer(*_args) -> str:
         raise RenderError("disk full")
 
-    run = run_pipeline([ANALYSIS, SUMMARY, TABLE, NO_ISSUES], renderer=broken_renderer)
+    run = run_pipeline([ANALYSIS, DRAFT, NO_CHANGES], renderer=broken_renderer)
 
     assert run.result.http_status == 502
     assert run.result.response.message == "Rendering the document failed: disk full"
     assert run.result.document_name is None
-    assert _step(run, "render").status == "failed"
+
+
+# --------------------------------------------------------------------------- 8 Dec live N1: Summary emptied by the review
+
+
+def test_a_section_the_review_returns_empty_keeps_its_draft(run_pipeline, caplog) -> None:
+    emptied = revision({"id": "S1"}, changes=("Removed the summary to avoid repetition",))
+
+    with caplog.at_level(logging.INFO, logger="app.agent"):
+        run = run_pipeline([ANALYSIS, DRAFT, emptied])
+
+    assert run.result.response.status == "success"
+    assert run.rendered[-1][0].items[0].text == "Delay the launch to March 3"  # the drafted Summary
+    assert "The review returned 'Summary' empty; the drafted version was kept." in run.result.response.warnings
+    messages = [record.getMessage() for record in caplog.records]
+    assert "Revise: Removed the summary to avoid repetition" in messages
+
+
+def test_the_review_is_told_never_to_empty_a_requested_section(run_pipeline) -> None:
+    run = run_pipeline([ANALYSIS, DRAFT, NO_CHANGES])
+
+    assert "Never empty or remove a requested section; a summary may briefly restate the key decisions." in (
+        run.fake.requests[2][-1]["content"])
+
+
+def test_code_notes_are_written_to_the_app_log(run_pipeline, caplog) -> None:
+    invented = {"sections": [{**SUMMARY, "items": [{"text": "Omar will hire 4 contractors by 9 May"}]}, TABLE]}
+
+    with caplog.at_level(logging.INFO, logger="app.agent"):
+        run_pipeline([ANALYSIS, invented, NO_CHANGES])
+
+    assert any(record.getMessage().startswith("Code note for S1: ") for record in caplog.records)

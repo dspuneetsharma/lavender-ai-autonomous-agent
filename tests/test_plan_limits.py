@@ -1,221 +1,85 @@
-"""Plan size limits: oversized plans are grouped before any section is written, without dropping items."""
+"""Size limits: every call fits the per-call cap; a large draft is split in two, never one call per section.
 
-import pytest
+These are offline estimates (characters / 4 + 10%); real token counts come only from live runs.
+"""
 
-from app.agent.pipeline import AgentPipeline
+from app.agent.drafter import draft_messages
+from app.agent.planner import ANALYZE_STEP, build_plan
+from app.agent.prompting import step_messages
+from app.agent.review import MIN_REVISE_COMPLETION, revise, revise_messages
 from app.config import Settings
-from app.guardrails import dependency_order, merge_to_limit, validate_plan
-from app.llm import FakeLLM, LLMClient, TokenPacer
-from app.schemas import Analysis, Plan, Section
-from app.tools import TOOLS
+from app.llm import RequestBudget, estimate_prompt_tokens
+from app.schemas import Analysis, Draft, Revision, Section
+from sample_data import ANALYSIS, MINUTES_REQUEST, NO_CHANGES, SUMMARY, TABLE
 
-REQUEST = (
-    "Create a project plan to migrate our CRM to the cloud. Assess feasibility, identify conflicting "
-    "requirements, and propose phases, responsibilities by role, a timeline, potential risks and "
-    "mitigations, and decisions needed before execution."
-)
-REQUESTED = [
-    ("R1", "Feasibility assessment", "Assess feasibility"),
-    ("R2", "Conflicting requirements", "identify conflicting requirements"),
-    ("R3", "Phases", "phases"),
-    ("R4", "Responsibilities by role", "responsibilities by role"),
-    ("R5", "Timeline", "a timeline"),
-    ("R6", "Risks and mitigations", "potential risks and mitigations"),
-    ("R7", "Decisions needed before execution", "decisions needed before execution"),
-]
+LONG_REQUEST = "Create a project plan for the office move. " + "The team needs a clear, safe and quiet move. " * 120
 
 
-def _task(task_id: str, title: str, covers: list[str]) -> dict:
-    return {"id": task_id, "tool": "write_section", "title": title, "purpose": title, "covers": covers}
+def test_defaults_fit_the_free_tier(settings: Settings, make_client) -> None:
+    client, _ = make_client([])
+    analyze = step_messages(LONG_REQUEST, ANALYZE_STEP.format(min_sections=2, max_sections=6))
+
+    assert settings.per_call_token_cap <= settings.pacer_window_tokens == 8_000
+    assert len(LONG_REQUEST) <= settings.max_request_chars
+    assert client.worst_case_tokens(analyze, Analysis, settings.completion_tokens_analyze) <= settings.per_call_token_cap
 
 
-ONE_TASK_PER_ITEM = [_task(f"T{n}", description, [item_id])
-                     for n, (item_id, description, _) in enumerate(REQUESTED, start=1)]
-GROUPED = ONE_TASK_PER_ITEM[:5] + [_task("T6", "Risks, Mitigations & Decisions Needed", ["R6", "R7"])]
-ANALYSIS = {
-    "is_document_request": True,
-    "title": "CRM Cloud Migration Plan",
-    "document_type": "project plan",
-    "category": "planning",
-    "requested_items": [{"id": i, "description": d, "quote": q} for i, d, q in REQUESTED],
-    "tasks": ONE_TASK_PER_ITEM,
-}
+def _six_sections() -> dict:
+    return {**ANALYSIS, "outline": [{"title": f"Part {n}", "covers": ["R1", "R2"] if n == 1 else []}
+                                    for n in range(1, 7)]}
 
 
-@pytest.fixture
-def analysis() -> Analysis:
-    return Analysis.model_validate(ANALYSIS)
+def _cap_that_forces_a_split(settings: Settings, make_client) -> Settings:
+    """A per-call cap with room for about 3,000 completion tokens: too little for the whole draft (4,000)."""
+    client, _ = make_client([])
+    analysis = Analysis.model_validate(_six_sections())
+    whole = draft_messages(build_plan(analysis).sections, [], build_plan(analysis), analysis, MINUTES_REQUEST)
+    prompt = client.worst_case_tokens(whole, Draft, 0)
+    # The analyze prompt is a little longer than the draft prompt, so its cap shrinks too to fit.
+    return settings.model_copy(update={"per_call_token_cap": prompt + 3_000, "completion_tokens_analyze": 2_000})
 
 
-def test_defaults_fit_the_free_tier(settings: Settings) -> None:
-    assert settings.max_plan_tasks == 6
-    assert settings.request_deadline_s == 480
-    assert settings.request_token_ceiling == 40_000
-    assert settings.llm_call_timeout_s == 30
+def test_a_draft_too_large_for_one_call_is_written_in_two_halves(run_pipeline, settings, make_client) -> None:
+    small_cap = _cap_that_forces_a_split(settings, make_client)
+    first = {"sections": [{"id": f"S{n}", "paragraphs": [f"Priya and Omar met on Monday, part {n}."]}
+                          for n in (1, 2, 3)]}
+    second = {"sections": [{"id": f"S{n}", "paragraphs": [f"Part {n} notes."]} for n in (4, 5, 6)]}
+
+    run = run_pipeline([_six_sections(), first, second, NO_CHANGES], run_settings=small_cap)
+
+    prompts = [request[-1]["content"] for request in run.fake.requests]
+    assert "Write only sections S1, S2, S3 in one JSON reply" in prompts[1]
+    assert "Write only sections S4, S5, S6 in one JSON reply" in prompts[2]
+    assert "Sections already written" in prompts[2] and "part 1." in prompts[2]
+    for request, cap in zip(run.fake.requests[1:3], run.fake.completion_caps[1:3]):
+        assert cap < settings.completion_tokens_draft  # each half uses the room its prompt leaves
+        assert estimate_prompt_tokens(request, small_cap) + cap <= small_cap.per_call_token_cap
+    assert run.result.response.usage.llm_calls == 4
+    assert [s.id for s in run.rendered[0]][:6] == ["S1", "S2", "S3", "S4", "S5", "S6"]
 
 
-def test_plan_over_the_task_limit_is_rejected(settings: Settings, analysis: Analysis) -> None:
-    errors = validate_plan(Plan(tasks=ONE_TASK_PER_ITEM), analysis, TOOLS.keys(), settings)
+def test_a_normal_draft_is_one_call(run_pipeline) -> None:
+    run = run_pipeline([ANALYSIS, {"sections": [SUMMARY, TABLE]}, NO_CHANGES])
 
-    assert errors == ["The plan must have 2-6 tasks; it has 7."]
-
-
-def test_plan_under_the_task_limit_explains_the_automatic_assumptions_section(
-    settings: Settings, analysis: Analysis
-) -> None:
-    one_task = Plan(tasks=[_task("T1", "Whole plan", [item_id for item_id, _, _ in REQUESTED])])
-
-    errors = validate_plan(one_task, analysis, TOOLS.keys(), settings)
-
-    assert errors[0] == "The plan must have 2-6 tasks; it has 1."
-    assert "an Assumptions-only section does not count" in errors[1]
+    assert run.result.response.usage.llm_calls == 3
+    assert "Write every section of the outline" in run.fake.requests[1][-1]["content"]
 
 
-def test_grouped_plan_keeps_every_requested_item(settings: Settings, analysis: Analysis) -> None:
-    assert validate_plan(Plan.model_validate({"tasks": GROUPED}), analysis, TOOLS.keys(), settings) == []
+def test_revise_shrinks_its_completion_cap_to_fit_and_skips_when_nothing_fits(settings, make_client) -> None:
+    analysis = Analysis.model_validate(ANALYSIS)
+    plan = build_plan(analysis)
+    long_text = "Priya and Omar met on Monday to review the launch plan in detail. " * 60
+    sections = [Section(id="S1", heading="Summary", paragraphs=[long_text], covers=["R1"])]
+    client, fake = make_client([NO_CHANGES])
+    budget = RequestBudget.from_settings(settings)
 
+    outcome = revise(sections, {}, plan, analysis, MINUTES_REQUEST, client, budget, settings)
+    tight = settings.model_copy(update={"per_call_token_cap": 2_000})
+    skipped = revise(sections, {}, plan, analysis, MINUTES_REQUEST, client, budget, tight)
 
-def test_grouping_that_drops_a_requested_item_is_rejected(settings: Settings, analysis: Analysis) -> None:
-    dropped = ONE_TASK_PER_ITEM[:6]
-
-    errors = validate_plan(Plan.model_validate({"tasks": dropped}), analysis, TOOLS.keys(), settings)
-
-    assert errors == ["Requested items not covered by any task: R7."]
-
-
-def test_oversized_plan_is_regrouped_before_any_section_is_written(settings: Settings) -> None:
-    section = {"paragraphs": ["The CRM migration to the cloud needs a feasibility assessment."],
-               "items": []}
-    no_issues = {"issues": []}
-    fake = FakeLLM([ANALYSIS, {"tasks": GROUPED}, *[section] * 6, no_issues, no_issues])
-    client = LLMClient(fake, TokenPacer(settings.pacer_window_tokens, settings.pacer_window_s), settings,
-                       sleep=lambda _: None)
-    rendered: list[Section] = []
-
-    def renderer(_: Analysis, sections: list[Section], _notes: object = None) -> str:
-        rendered.extend(sections)
-        return "plan.docx"
-
-    result = AgentPipeline(client, renderer, settings).run(REQUEST)
-
-    assert result.response.status == "success"
-    assert "fixing a document plan" in fake.requests[1][0]["content"]
-    assert "it has 7" in fake.requests[1][-1]["content"]
-    assert [s.heading for s in rendered][-1] == "Risks, Mitigations & Decisions Needed"
-    assert {item_id for s in rendered for item_id in s.covers} == {item_id for item_id, _, _ in REQUESTED}
-
-
-def test_merge_to_limit_keeps_every_covered_item(settings: Settings, analysis: Analysis) -> None:
-    merged = merge_to_limit(Plan.model_validate({"tasks": ONE_TASK_PER_ITEM}), settings.max_plan_tasks)
-
-    assert [task.id for task in merged.tasks] == ["T1", "T2", "T3", "T4", "T5", "T6"]
-    assert merged.tasks[-1].title == "Risks and mitigations & Decisions needed before execution"
-    assert merged.tasks[-1].covers == ["R6", "R7"]
-    assert validate_plan(merged, analysis, TOOLS.keys(), settings) == []
-
-
-def test_merge_to_limit_redirects_dependencies_and_never_mixes_tools() -> None:
-    plan = Plan.model_validate({"tasks": [
-        _task("T1", "Overview", ["R1"]),
-        _task("T2", "Phases", ["R3"]),
-        {**_task("T3", "Timeline", ["R5"]), "tool": "build_table", "depends_on": ["T2"]},
-    ]})
-
-    merged = merge_to_limit(plan, 2)
-
-    assert [(task.id, task.tool, task.covers) for task in merged.tasks] == [
-        ("T1", "write_section", ["R1", "R3"]),
-        ("T3", "build_table", ["R5"]),
-    ]
-    assert merged.tasks[1].depends_on == ["T1"]
-
-
-def test_replan_that_still_exceeds_the_limit_is_merged_in_code(settings: Settings) -> None:
-    """Regression: the live CRM request failed because the analyze plan and the re-plan both had 7 tasks."""
-    section = {"paragraphs": ["The CRM migration to the cloud needs a feasibility assessment."],
-               "items": []}
-    no_issues = {"issues": []}
-    fake = FakeLLM([ANALYSIS, {"tasks": ONE_TASK_PER_ITEM}, *[section] * 6, no_issues, no_issues])
-    client = LLMClient(fake, TokenPacer(settings.pacer_window_tokens, settings.pacer_window_s), settings,
-                       sleep=lambda _: None)
-    rendered: list[Section] = []
-
-    def renderer(_: Analysis, sections: list[Section], _notes: object = None) -> str:
-        rendered.extend(sections)
-        return "plan.docx"
-
-    result = AgentPipeline(client, renderer, settings).run(REQUEST)
-
-    assert "a plan of 2-6 tasks" in fake.requests[0][0]["content"]
-    assert "list of 2-6 tasks" in fake.requests[1][0]["content"]
-    assert "The plan must have 2-6 tasks; it has 7." in fake.requests[1][-1]["content"]
-    assert result.response.status == "success"
-    assert len(rendered) == 6
-    assert {item_id for s in rendered for item_id in s.covers} == {item_id for item_id, _, _ in REQUESTED}
-
-
-def _plan(*tasks: dict) -> Plan:
-    return Plan.model_validate({"tasks": list(tasks)})
-
-
-def _table(task_id: str, title: str, covers: list[str], **extra: object) -> dict:
-    return {**_task(task_id, title, covers), "tool": "build_table", **extra}
-
-
-def test_merge_keeps_both_purposes_covers_and_prerequisites_and_is_required_if_either_was() -> None:
-    plan = _plan(
-        _table("T1", "Budget", ["R1"]),
-        _table("T2", "Team", ["R2"]),
-        {**_task("T3", "Risks", ["R3"]), "purpose": "List the main risks.", "depends_on": ["T1"],
-         "required": False},
-        {**_task("T4", "Decisions", ["R4"]), "purpose": "List decisions needed.", "depends_on": ["T2"]},
-    )
-
-    merged = merge_to_limit(plan, 3).tasks[-1]
-
-    assert merged.title == "Risks & Decisions"
-    assert merged.purpose == "List the main risks. List decisions needed."
-    assert merged.covers == ["R3", "R4"]
-    assert merged.depends_on == ["T1", "T2"]
-    assert merged.required is True
-
-
-def test_merge_never_joins_a_task_with_its_direct_prerequisite() -> None:
-    plan = _plan(
-        _task("T1", "Overview", ["R1"]),
-        _task("T2", "Phases", ["R2"]),
-        {**_task("T3", "Phase details", ["R3"]), "depends_on": ["T2"]},
-    )
-
-    merged = merge_to_limit(plan, 2)
-
-    assert [(task.id, task.covers, task.depends_on) for task in merged.tasks] == [
-        ("T1", ["R1", "R2"], []),
-        ("T3", ["R3"], ["T1"]),
-    ]
-    assert dependency_order(merged.tasks) is not None
-
-
-def test_merge_never_joins_tasks_linked_through_another_task() -> None:
-    # T2 needs T3 and T3 needs T1, so merging T1 and T2 would create a cycle.
-    plan = _plan(
-        _task("T1", "Scope", ["R1"]),
-        {**_task("T2", "Summary", ["R2"]), "depends_on": ["T3"]},
-        _table("T3", "Timeline", ["R3"], depends_on=["T1"]),
-    )
-
-    assert merge_to_limit(plan, 2) == plan
-
-
-def test_plan_fails_clearly_when_no_safe_merge_reaches_the_limit(settings: Settings) -> None:
-    alternating = [task if n % 2 else {**task, "tool": "build_table"}
-                   for n, task in enumerate(ONE_TASK_PER_ITEM)]
-    fake = FakeLLM([{**ANALYSIS, "tasks": alternating}, {"tasks": alternating}])
-    client = LLMClient(fake, TokenPacer(settings.pacer_window_tokens, settings.pacer_window_s), settings,
-                       sleep=lambda _: None)
-
-    result = AgentPipeline(client, lambda _a, _s: "plan.docx", settings).run(REQUEST)
-
-    assert result.response.status == "failed"
-    assert "No safe merge reaches 6 tasks" in result.response.message
-    assert len(fake.requests) == 2
+    messages = revise_messages(sections, {}, plan, analysis, MINUTES_REQUEST)
+    cap = fake.completion_caps[0]
+    assert outcome.ran and MIN_REVISE_COMPLETION <= cap <= settings.completion_tokens_revise
+    assert client.worst_case_tokens(messages, Revision, cap) <= settings.per_call_token_cap
+    assert not skipped.ran and len(fake.requests) == 1  # the skipped review made no call
+    assert skipped.warnings == ["The draft was too long to review in one call; it was kept as drafted."]

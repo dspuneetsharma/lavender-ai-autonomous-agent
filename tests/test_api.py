@@ -10,7 +10,7 @@ from app.agent.pipeline import AgentPipeline
 from app.config import Settings, get_settings
 from app.docx_builder import DocxRenderer
 from app.main import DOCX_MEDIA_TYPE, create_app
-from sample_data import ANALYSIS, INJECTION, MINUTES_REQUEST, NO_ISSUES, OFF_TOPIC, SUMMARY, TABLE
+from sample_data import ANALYSIS, DRAFT, INJECTION, MINUTES_REQUEST, NO_CHANGES, OFF_TOPIC
 
 
 @pytest.fixture
@@ -28,7 +28,7 @@ def api(settings: Settings, make_client) -> Callable[[list[object]], TestClient]
 
 
 def test_success_returns_a_link_that_downloads_the_document(api) -> None:
-    with api([ANALYSIS, SUMMARY, TABLE, NO_ISSUES]) as client:
+    with api([ANALYSIS, DRAFT, NO_CHANGES]) as client:
         body = client.post("/agent", json={"request": MINUTES_REQUEST}).json()
         download = client.get(body["document_url"])
 
@@ -79,7 +79,7 @@ def test_off_topic_returns_422_with_no_link(api) -> None:
 
 
 def test_failed_run_returns_502_with_no_link(api) -> None:
-    with api([ANALYSIS, "bad", "bad", "bad"]) as client:
+    with api([ANALYSIS, "bad", "bad"]) as client:  # the draft fails twice: no document
         response = client.post("/agent", json={"request": MINUTES_REQUEST})
 
     assert response.status_code == 502

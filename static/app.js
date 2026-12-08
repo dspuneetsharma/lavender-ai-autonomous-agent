@@ -199,6 +199,8 @@ function renderResult(data) {
     const u = data.usage;
     card.append(el("div", "usage",
       `${u.llm_calls} LLM calls · ${u.tokens_used.toLocaleString()} tokens · ${u.duration_s}s` +
+      (u.wait_s ? ` (${u.wait_s}s waiting for the rate limit)` : "") +
+      (u.cached_tokens ? ` · ${u.cached_tokens.toLocaleString()} cached tokens` : "") +
       (u.failed_attempts ? ` · ${u.failed_attempts} failed attempts` : "")));
   }
   appendMessage("agent", card);

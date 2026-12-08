@@ -1,18 +1,28 @@
-"""Post-generation guardrails: record-vs-proposal grounding, completeness re-check and the final gate.
+"""Code checks after drafting, split into hard rules and advisory notes.
 
-Grounding checks facts against the user's request by meaning, not spelling (see `app/facts.py`):
-"8am-12pm" matches "8am to 12 pm", while a time, date, figure or name not in the request becomes
-"To be confirmed".
+Hard (code fixes, never by failing the run):
+- a name, number, amount or date in unlabelled content (assumptions included) that is in neither the
+  request nor a code-derived fact is marked "(to be confirmed)" (bullets and rows are also labelled
+  "Proposed" in the data); an unstated owner/due/value on an unlabelled row becomes "To be confirmed".
+  Open questions are never marked;
+- a required section still empty after revision fails the run (a requested item is missing).
+
+Advisory (sent to the revise call as notes; nothing is deleted because of them): weakly supported
+sentences (record documents only), sentences about the document, dates after the derived end,
+request facts the document never mentions, and
+assumptions that state an unstated date or figure.
+
+Formatting cleanups (label words in the text, "TBC" spellings, bullets that only repeat the heading, a
+"(to be confirmed)" on a suggested row the section already presents as a proposal) run on the draft and
+again after revision. A date the request states is never an error.
 """
 
 import re
-from collections import Counter
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import date
 
 from app.facts import (
-    DerivedEnd,
     FactSource,
     RequestFact,
     content_tokens,
@@ -20,28 +30,23 @@ from app.facts import (
     format_date,
     full_dates,
     missing_facts,
+    name_spans,
     parse_date,
     readings_of,
     request_facts,
     split_sentences,
     unsupported_words,
+    value_spans,
 )
 from app.guardrails import normalize_text
-from app.schemas import Analysis, DocumentCategory, Item, ItemKind, Plan, Section
+from app.schemas import PROPOSAL_LABELS, Analysis, Item, Section
 
 TO_BE_CONFIRMED = "To be confirmed"
-
-_FORCED_RECORD_TYPES = frozenset({"decision", "action", "attendee", "figure", "point", "risk"})
-_SUGGESTION_WORDS = ("recommend", "suggest", "propos", "idea", "next step", "improve")
-_RISK_LABEL = "Potential"
-_MIN_UNSUPPORTED_WORDS = 3  # a short framing sentence ("The phases below are proposed.") is never flagged
+_TBC_MARK = " (to be confirmed)"
 _DEFAULT_LABEL = "Proposed"
-# A suggestion that restates a request sentence: shares >= 3 of its words. With at most 1 new word it
-# becomes a record; covering half the sentence but adding 2+ new words, it is flagged for repair.
-_RESTATE_MIN_SHARED = 3
-_RESTATE_MAX_NEW_WORDS = 1
-_RESTATE_MIN_COVERAGE = 0.5
-# Sentences that describe the document, the request or the task instead of the subject.
+_EDGE_PUNCTUATION = " .,;:!?\"'()[]"
+_SNIPPET_CHARS = 60
+_MIN_UNSUPPORTED_WORDS = 3  # a short framing sentence ("The phases below are proposed.") is never noted
 _META_PATTERNS = tuple(
     re.compile(pattern)
     for pattern in (
@@ -53,38 +58,35 @@ _META_PATTERNS = tuple(
         r"\bas requested\b",
     )
 )
-_PURPOSE_MATCH = 0.7  # share of a sentence's own (not-in-request) words copied from the task purpose
-_MIN_PURPOSE_WORDS = 3
-_FACT_FIELDS = ("owner", "due", "value")
-_EDGE_PUNCTUATION = " .,;:!?\"'()[]"
-_MIN_ORDERED_WORDS = 2
-_NEGATION_WORDS = frozenset({"not", "no", "never", "without", "cannot", "nor", "none"})
-_CLAUSE_BREAK = re.compile(r"[,;:]|\bbut\b", re.IGNORECASE)
-# Fields that don't apply to an item type: an unstated value there is left empty, not "To be confirmed".
-_NOT_APPLICABLE = {
-    "figure": ("owner", "due"),
-    "risk": ("owner", "due"),
-    "decision": ("owner", "value"),
-    "attendee": ("owner", "due", "value"),
-}
-_ROLE_PREFIX = re.compile(r"^[^:]{1,40}:\s*(?=\S)")  # "Project lead: Anita Rao" -> "Anita Rao"
-_PROPOSED_OWNER = " (Proposed)"
+_ROLE_PREFIX = re.compile(r"^[^:]{1,40}:\s*(?=\S)")
+_FOLLOWING_YEAR = re.compile(r",?\s+(?:19|20)\d{2}\b")
+_SAYS_PROPOSED = re.compile(r"\b(?:propos|recommend|suggest|estimat)\w*", re.IGNORECASE)
+# Suggestions whose stated figures need an intro line; "Potential" risks read as possibilities already.
+_INTRODUCED_LABELS = frozenset({"Proposed", "Recommended", "Illustrative"})
+_TBC_SUFFIX = re.compile(r"\s*\((?:to be confirmed|tbc|tbd)\)", re.IGNORECASE)
 _FILLER_MARKERS = ("lorem ipsum", "[insert", "[placeholder", "placeholder text", "<to be written>")
-_SNIPPET_CHARS = 60
-
-
-@dataclass
-class GroundingResult:
-    """Grounded sections plus what changed. `emptied_section_ids` lost all their structured items."""
-
-    sections: list[Section]
-    warnings: list[str] = field(default_factory=list)
-    emptied_section_ids: set[str] = field(default_factory=set)
+_TBC_SPELLINGS = frozenset({"tbc", "tbd", "to be confirmed", "to be decided", "to be determined"})
+_EMPTY_SPELLINGS = frozenset({"n/a", "na", "none", "-", "—", "–", "null"})
+# A number right after one of these words numbers a step ("Phase 2", "Week 3"); it is not a stated fact.
+_ORDINAL_WORDS = frozenset(
+    "phase step week day stage sprint option part item wave round milestone month level tier section v "
+    "version risk action goal objective task decision".split()
+)
+# Capitalised words that are roles, units or document words, not names of people, places or products.
+_GENERIC_WORDS = frozenset(
+    "lead leads manager managers team teams owner owners coordinator officer director head committee board "
+    "staff member members department group stakeholders stakeholder sponsor project plan phase week stage "
+    "step sprint the a an and of for to be confirmed tbc proposed recommended potential illustrative "
+    "assumption assumptions key".split()
+)
+_LABEL_PREFIX = re.compile(
+    r"^\s*\(?(?P<label>" + "|".join(PROPOSAL_LABELS) + r")\)?\s*[:\-–—]\s*(?=\S)", re.IGNORECASE
+)
 
 
 @dataclass
 class CompletenessResult:
-    """Sections kept after the completeness re-check, and the facts the pipeline turns into a status."""
+    """Sections kept after the completeness check, and the facts the pipeline turns into a status."""
 
     sections: list[Section]
     warnings: list[str] = field(default_factory=list)
@@ -92,473 +94,316 @@ class CompletenessResult:
     failures: list[str] = field(default_factory=list)
 
 
-@dataclass(frozen=True)
-class _GroundingContext:
-    category: DocumentCategory | None
-    source: str
-    facts: FactSource
-    known_assumptions: frozenset[str]
-    suggestion_items: frozenset[str]
-    readings: frozenset[str]
-    sentences: tuple[tuple[str, frozenset[str], int], ...]  # (sentence, its readings, content words)
+# --------------------------------------------------------------------------- formatting cleanups
 
 
-# --------------------------------------------------------------------------- grounding
-
-
-def ground_sections(sections: Sequence[Section], analysis: Analysis, request_text: str) -> GroundingResult:
-    """Enforce item kinds, then check every record fact against the request."""
-    context = _GroundingContext(
-        category=analysis.category,
-        source=normalize_text(request_text),
-        facts=FactSource.from_text(request_text),
-        known_assumptions=frozenset(assumption.id for assumption in analysis.assumptions),
-        suggestion_items=frozenset(
-            item.id for item in analysis.requested_items if _asks_for_suggestions(item.description, item.quote)
-        ),
-        readings=readings_of(request_text),
-        sentences=_request_sentences(request_text),
-    )
-    result = GroundingResult(sections=[])
-
-    for section in map(_without_heading_echoes, sections):
-        items = _ground_items(section.items, section, context, result.warnings)
+def tidy_sections(sections: Sequence[Section]) -> list[Section]:
+    """Formatting only, no meaning change: a label written into the text moves to the label field
+    ("Proposed: Book a venue"); an owner loses a role prefix ("Project lead: Anita Rao" -> "Anita Rao");
+    "TBC"/"TBD" become "To be confirmed" and "N/A" an empty field; a bullet or row that only repeats the
+    section heading is dropped. In a section whose heading or intro presents its rows as a proposal ("We
+    propose…", "Proposed …"), a suggested row needs no "(to be confirmed)": the proposal says it already."""
+    result: list[Section] = []
+    for section in sections:
+        heading = _match_key(section.heading)
+        proposal = presents_as_proposal(section)
+        items = [_tidy_item(item, proposal) for item in section.items if _match_key(item.text) != heading]
         table = section.table
         if table is not None:
-            table = table.model_copy(
-                update={"rows": _ground_items(table.rows, section, context, result.warnings)}
-            )
-
-        had_structured = bool(section.items or (section.table and section.table.rows))
-        has_structured = bool(items or (table and table.rows))
-        if had_structured and not has_structured:
-            result.emptied_section_ids.add(section.task_id)
-
-        result.sections.append(section.model_copy(update={"items": items, "table": table}))
+            rows = [_tidy_item(row, proposal) for row in table.rows if _match_key(row.text) != heading]
+            table = table.model_copy(update={"rows": rows})
+        result.append(section.model_copy(update={"items": items, "table": table}))
     return result
 
 
-def _without_heading_echoes(section: Section) -> Section:
-    """Drop bullets or rows whose whole text only repeats the section heading (e.g. "Background").
-
-    Runs before grounding, so a section is not treated as having lost real content.
-    """
-    heading = _match_key(section.heading)
-    items = [item for item in section.items if _match_key(item.text) != heading]
-    table = section.table
-    if table is not None:
-        table = table.model_copy(update={"rows": [r for r in table.rows if _match_key(r.text) != heading]})
-    return section.model_copy(update={"items": items, "table": table})
+def presents_as_proposal(section: Section) -> bool:
+    """The heading or a paragraph says its rows are proposed, recommended, suggested or estimated."""
+    return bool(_SAYS_PROPOSED.search(section.heading)) or any(_SAYS_PROPOSED.search(p) for p in section.paragraphs)
 
 
-def _asks_for_suggestions(*texts: str) -> bool:
-    return any(word in normalize_text(text) for text in texts for word in _SUGGESTION_WORDS)
-
-
-def _ground_items(
-    items: Sequence[Item], section: Section, context: _GroundingContext, warnings: list[str]
-) -> list[Item]:
-    """Ground each item, dropping removed ones; warnings are appended to `warnings`."""
-    grounded = (_ground_item(item, section, context, warnings) for item in items)
-    return [item for item in grounded if item is not None]
-
-
-def _ground_item(
-    item: Item, section: Section, context: _GroundingContext, warnings: list[str]
-) -> Item | None:
-    """Return the grounded item, or None if it is an unsupported record."""
-    heading = section.heading
-    asked_for_suggestions = bool(context.suggestion_items & set(section.covers))
-    item = item.model_copy(update={"kind": _enforced_kind(item, context.category, asked_for_suggestions)})
-    if _is_risk(item, heading):
-        if item.label != _RISK_LABEL:
-            item = item.model_copy(update={"label": _RISK_LABEL})
-    elif item.kind == "proposal" and item.type != "risk":
-        match = _restatement(item.text, context.readings, context.sentences)
-        if match and match.shared >= _RESTATE_MIN_SHARED and match.new_words <= _RESTATE_MAX_NEW_WORDS:
-            warnings.append(f"'{heading}': '{_snippet(item.text)}' restates the request; shown as a record.")
-            item = item.model_copy(
-                update={"kind": "record", "label": None, "assumption_id": None, "source_quote": match.sentence}
-            )
-
-    item = _tidy_fields(item, "risk" if _is_risk(item, heading) else item.type, context)
-
-    if item.assumption_id is not None and item.assumption_id not in context.known_assumptions:
-        warnings.append(f"'{heading}': cites unknown assumption {item.assumption_id}; citation removed.")
-        item = item.model_copy(update={"assumption_id": None})
-
-    if item.kind == "record" and not (
-        _quote_supported(item.source_quote, context) or _quote_supported(item.text, context)
-    ):
-        warnings.append(f"'{heading}': removed {item.type} not in the request: '{_snippet(item.text)}'.")
-        return None
-
-    if item.kind == "record" or context.category == "record":
-        updates: dict[str, str] = {}
-        for name in _FACT_FIELDS:
-            value = getattr(item, name)
-            if value and not _is_to_be_confirmed(value) and not _value_supported(value, context):
-                updates[name] = TO_BE_CONFIRMED
-                warnings.append(f"'{heading}': {name} '{_snippet(value)}' not in the request; marked TBC.")
-        owner = item.owner
-        if (
-            item.kind == "record" and owner and "owner" not in updates
-            and not _is_to_be_confirmed(owner) and not _owner_assigned(item, owner, context)
-        ):
-            updates["owner"] = owner + _PROPOSED_OWNER
-            warnings.append(
-                f"'{heading}': owner '{_snippet(owner)}' is not assigned to '{_snippet(item.text)}' in the "
-                "request; shown as Proposed."
-            )
-        item = item.model_copy(update=updates)
-    return item
-
-
-def _tidy_fields(item: Item, item_type: str, context: _GroundingContext) -> Item:
-    """Owner is the name only ("Project lead: Anita Rao" -> "Anita Rao"); a field that doesn't apply to
-    the item's type (owner or due on a budget figure or a risk) is left empty unless the request states it."""
+def _tidy_item(item: Item, in_proposal: bool = False) -> Item:
     updates: dict[str, str | None] = {}
-    if item.owner and (name := _ROLE_PREFIX.sub("", item.owner)) != item.owner:
-        updates["owner"] = name
-    for name in _NOT_APPLICABLE.get(item_type, ()):
+    prefix = _LABEL_PREFIX.match(item.text)
+    if prefix:
+        updates["text"] = item.text[prefix.end():]
+        if item.label is None:
+            updates["label"] = prefix.group("label").capitalize()
+    if in_proposal and (item.is_proposal or "label" in updates):
+        for name in ("text", "owner", "due", "value"):
+            value = updates.get(name, getattr(item, name))
+            if value and _TBC_SUFFIX.search(value):
+                updates[name] = _TBC_SUFFIX.sub("", value).strip() or TO_BE_CONFIRMED
+    if item.owner and (name_only := _ROLE_PREFIX.sub("", item.owner)) != item.owner:
+        updates["owner"] = name_only  # "Project lead: Anita Rao" -> "Anita Rao"
+    for name in ("owner", "due", "value"):
         value = updates.get(name, getattr(item, name))
-        if value and (_is_to_be_confirmed(value) or not _value_supported(value, context)):
+        if value is None:
+            continue
+        key = _match_key(value)
+        if key in _TBC_SPELLINGS:
+            updates[name] = TO_BE_CONFIRMED
+        elif key in _EMPTY_SPELLINGS or not key:
             updates[name] = None
     return item.model_copy(update=updates) if updates else item
 
 
-def _owner_assigned(item: Item, owner: str, context: _GroundingContext) -> bool:
-    """The owner is named in the request sentence the record comes from ("Rahul to fix the login bug")."""
-    name = re.sub(r"\s*\([^)]*\)", "", owner).strip() or owner  # "Nikita (Engineering Lead)" -> "Nikita"
-    for sentence in _source_sentences(item, context):
-        if _in_source(name, normalize_text(sentence)) or FactSource.from_text(sentence).supports_value(name):
-            return True
-    return False
+# --------------------------------------------------------------------------- hard rule: no invented facts
 
 
-def _source_sentences(item: Item, context: _GroundingContext) -> list[str]:
-    """Request sentences holding the record's quote or text; else the sentence it repeats most."""
-    texts = [text for text in (item.source_quote, item.text) if text]
-    found = [
-        sentence
-        for sentence, _, _ in context.sentences
-        if any(
-            _in_source(text, normalize_text(sentence))
-            or _in_order_in_one_clause(text, [(sentence, frozenset(), 0)])
-            for text in texts
+@dataclass(frozen=True)
+class _FactContext:
+    """What a stated fact may come from: the request and the facts code derived from it."""
+
+    facts: FactSource
+    words: frozenset[str]  # every word of the request, headings and title, case-folded
+
+    @classmethod
+    def build(cls, request_text: str, sections: Sequence[Section], title: str | None) -> "_FactContext":
+        derived = derived_end_date(request_text)
+        derived_text = (
+            f"{format_date(derived.start)} {format_date(derived.end)} {derived.duration}" if derived else ""
         )
-    ]
-    if found:
-        return found
-    match = _restatement(texts[0], context.readings, context.sentences) if texts else None
-    return [match.sentence] if match else []
+        visible = " ".join([request_text, title or "", *(section.heading for section in sections)])
+        words = frozenset(word.casefold() for word in re.findall(r"[^\W_]+", visible))
+        return cls(facts=FactSource.from_text(f"{request_text}\n{derived_text}"), words=words)
 
 
-def _enforced_kind(item: Item, category: DocumentCategory | None, asked_for_suggestions: bool) -> ItemKind:
-    """In record documents, fact-bearing types are always records, whatever the LLM said.
+def invented_spans(text: str, context: _FactContext) -> list[tuple[int, int]]:
+    """Positions of names, numbers, amounts and dates in `text` that the request doesn't state.
 
-    That includes discussion points and risks, so minutes never gain invented points; the exception is
-    a point or risk in a section covering a requested item that asks for suggestions or recommendations.
-    In planning documents the claimed kind is kept: a claimed record (e.g. a user-assigned task)
-    must pass grounding and is never downgraded to a proposal; generated content must be a
-    labelled proposal, which the gate checks.
+    Format differences are allowed ("8am" = "8:00 a.m.", "two" = "2"); a number that numbers a step
+    ("Phase 2") and number words ("one of the goals") are not treated as stated facts.
     """
-    if category != "record" or item.type not in _FORCED_RECORD_TYPES:
-        return item.kind
-    if item.type in {"point", "risk"} and asked_for_suggestions:
-        return item.kind
-    return "record"
+    spans: list[tuple[int, int]] = []
+    for start, end, tokens in value_spans(text):
+        if _numbers_a_step(text, start):
+            continue
+        if any(not (token & context.facts.readings) for token in tokens if token):
+            year = _FOLLOWING_YEAR.match(text, end)  # "9 March 2027" is one date: mark after the year
+            spans.append((start, year.end() if year else end))
+    offset = 0
+    for sentence in split_sentences(text):
+        offset = text.find(sentence, offset)
+        for start, end in name_spans(sentence):
+            if any(_is_new_name_word(word, context) for word in re.findall(r"[^\W_]+", sentence[start:end])):
+                spans.append((offset + start, offset + end))
+        offset += len(sentence)
+    return _merged(spans)
 
 
-def _is_risk(item: Item, heading: str) -> bool:
-    """A suggested risk: typed "risk", or an untyped point ("point") in a section about risks.
-
-    Its label is always "Potential", never "Proposed": a risk is a possibility, not a plan.
-    Mitigations are typed "action" and keep their own label.
-    """
-    if item.kind != "proposal":
-        return False
-    return item.type == "risk" or (
-        item.type == "point" and "risk" in normalize_text(heading) and item.label in {None, "Proposed"}
-    )
-
-
-def _quote_supported(quote: str | None, context: _GroundingContext) -> bool:
-    """A record's quote or text must appear in the request as one run, in any time/date/number format,
-    or have all its content words in the same order within one clause of a request sentence."""
-    return bool(quote) and (
-        _in_source(quote, context.source)
-        or context.facts.supports_quote(quote)
-        or _in_order_in_one_clause(quote, context.sentences)
-    )
-
-
-def _in_order_in_one_clause(quote: str, sentences: Sequence[tuple[str, frozenset[str], int]]) -> bool:
-    """E.g. "Phase 2 depends on Phase 1 being finished" in "Phase 2 starts on 1 March 2027 and depends
-    on Phase 1 being finished." The clause must have the same negations ("not", "no", ...), so leaving
-    out a "not" never flips the meaning; clauses end at , ; : and "but"."""
-    tokens = content_tokens(quote)
-    if len(tokens) < _MIN_ORDERED_WORDS:
-        return False
-    negations = _negations(quote)
-    for sentence, _, _ in sentences:
-        for clause in _CLAUSE_BREAK.split(sentence):
-            if _negations(clause) != negations:
-                continue
-            matched = 0
-            for token in content_tokens(clause):
-                if matched < len(tokens) and tokens[matched] & token:
-                    matched += 1
-            if matched == len(tokens):
-                return True
-    return False
-
-
-def _negations(text: str) -> frozenset[str]:
-    words = re.findall(r"[a-z]+", normalize_text(text).replace("n't", " not"))
-    return frozenset(word for word in words if word in _NEGATION_WORDS)
-
-
-def _value_supported(value: str, context: _GroundingContext) -> bool:
-    """An owner/due/value field must only contain facts and words that are in the request."""
-    return _in_source(value, context.source) or context.facts.supports_value(value)
-
-
-def _in_source(value: str, source: str) -> bool:
-    needle = normalize_text(value).strip(_EDGE_PUNCTUATION)
-    return bool(needle) and needle in source
-
-
-def _is_to_be_confirmed(value: str) -> bool:
-    return normalize_text(value).strip(_EDGE_PUNCTUATION) in {TO_BE_CONFIRMED.casefold(), "tbc"}
-
-
-def _snippet(text: str) -> str:
-    return text if len(text) <= _SNIPPET_CHARS else f"{text[:_SNIPPET_CHARS]}..."
-
-
-# --------------------------------------------------------------------------- completeness
-
-
-def check_completeness(
-    sections: Sequence[Section], emptied_section_ids: set[str], analysis: Analysis
-) -> CompletenessResult:
-    """Re-check each section after grounding: keep, mark as missing-source, drop (optional) or fail."""
-    missing_ids = {missing.item_id for missing in analysis.missing_info}
-    result = CompletenessResult(sections=[])
-
-    for section in sections:
-        heading = section.heading
-        if is_substantive(section, emptied_section_ids):
-            result.sections.append(section)
-        elif not section.required:
-            result.warnings.append(f"Optional section '{heading}' had no supported content and was removed.")
-            result.partial_reasons.append(f"Optional section '{heading}' was removed.")
-        elif missing_ids & set(section.covers):
-            result.sections.append(_with_missing_source_note(section))
-            result.partial_reasons.append(f"'{heading}' had no source facts in the request.")
+def _merged(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Sorted spans with overlapping ones joined (a date and its year flagged separately)."""
+    merged: list[tuple[int, int]] = []
+    for start, end in sorted(spans):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
         else:
-            result.failures.append(f"Required section '{heading}' has no supported content.")
-
-    # With no requested items (so no required task), any section with content meets the request.
-    planned_required = any(section.required for section in sections)
-    if not any(
-        (s.required or not planned_required) and s.missing_source_note is None for s in result.sections
-    ):
-        result.failures.append("No required section kept substantive content, so the request cannot be met.")
-    return result
+            merged.append((start, end))
+    return merged
 
 
-def is_substantive(section: Section, emptied_section_ids: set[str]) -> bool:
-    if section.task_id in emptied_section_ids:
+def _numbers_a_step(text: str, start: int) -> bool:
+    before = re.findall(r"[^\W_]+", text[:start])
+    return bool(before) and before[-1].casefold() in _ORDINAL_WORDS
+
+
+def _is_new_name_word(word: str, context: _FactContext) -> bool:
+    folded = word.casefold()
+    if folded in context.words or folded in _GENERIC_WORDS:
         return False
-    if section.table is not None:
-        return bool(section.table.rows)
-    return bool(section.paragraphs or section.items)
+    return not (word.isupper() and len(word) <= 4)  # short acronyms (QA, UI, KPI) are not names
 
 
-def _with_missing_source_note(section: Section) -> Section:
-    note = f"No information for '{section.heading}' was provided in the request — to be confirmed."
-    return section.model_copy(
-        update={"paragraphs": [], "items": [], "table": None, "missing_source_note": note}
-    )
-
-
-# --------------------------------------------------------------------------- duplicates
-
-
-def remove_duplicate_records(sections: Sequence[Section]) -> tuple[list[Section], list[str]]:
-    """Keep a record repeated in several sections only where its type makes up the largest share.
-
-    E.g. a decision listed under both "Meeting Details" and "Decisions" stays under "Decisions".
-    Two records match when they share a type and a source quote, or one text contains the other.
-    Ties keep both copies, and a section never loses all of its structured items this way.
-    """
-    shares = [_type_shares(section) for section in sections]
-    result: list[Section] = []
+def enforce_stated_facts(
+    sections: Sequence[Section], request_text: str, title: str | None = None
+) -> tuple[list[Section], list[str]]:
+    """The hard "no invented facts" rule, applied after revision. Labelled content is a suggestion and is
+    left alone. In unlabelled bullets, rows and paragraphs, an unstated name, number or date is marked
+    "(to be confirmed)" in the text (bullets and rows are also labelled "Proposed" in the data); an unstated
+    owner or due date, or a value with an unstated fact, becomes "To be confirmed". Nothing is deleted.
+    Labels are not printed in the document, so the inline mark is what tells the reader."""
+    context = _FactContext.build(request_text, sections, title)
     warnings: list[str] = []
-    for index, section in enumerate(sections):
-        items = [i for i in section.items if not _belongs_elsewhere(i, index, sections, shares)]
-        rows = [r for r in _rows(section) if not _belongs_elsewhere(r, index, sections, shares)]
-        removed = len(section.items) + len(_rows(section)) - len(items) - len(rows)
-        if removed == 0 or not (items or rows):
+    result: list[Section] = []
+    for section in sections:
+        if section.kind == "questions":  # a question states nothing
             result.append(section)
             continue
-        table = section.table.model_copy(update={"rows": rows}) if section.table else None
-        result.append(section.model_copy(update={"items": items, "table": table}))
-        warnings.append(f"'{section.heading}': removed {removed} item(s) repeated in another section.")
+        heading = section.heading
+        items = [_enforce_item(item, heading, context, warnings) for item in section.items]
+        table = section.table
+        if table is not None:
+            table = table.model_copy(
+                update={"rows": [_enforce_item(row, heading, context, warnings) for row in table.rows]}
+            )
+        paragraphs = [_mark_paragraph(p, heading, context, warnings) for p in section.paragraphs]
+        result.append(section.model_copy(update={"items": items, "table": table, "paragraphs": paragraphs}))
     return result, warnings
 
 
-def _belongs_elsewhere(
-    item: Item, index: int, sections: Sequence[Section], shares: list[dict[str, float]]
-) -> bool:
-    if item.kind != "record":
+def _enforce_item(item: Item, heading: str, context: _FactContext, warnings: list[str]) -> Item:
+    if item.is_proposal:
+        return item
+    updates: dict[str, str] = {}
+    for name in ("owner", "due", "value"):
+        value = getattr(item, name)
+        if not value or value == TO_BE_CONFIRMED:
+            continue
+        # A value may be descriptive (a mitigation, a note); only an unstated fact in it is a problem.
+        unstated = invented_spans(value, context) if name == "value" else not context.facts.supports_value(value)
+        if unstated:
+            updates[name] = TO_BE_CONFIRMED
+            warnings.append(f"'{heading}': {name} '{_snippet(value)}' is not in the request; shown as To be confirmed.")
+    spans = invented_spans(item.text, context)
+    if spans:
+        updates["label"] = _DEFAULT_LABEL
+        updates["text"] = _with_marks(item.text, spans)
+        found = ", ".join(f"'{item.text[s:e]}'" for s, e in spans)
+        warnings.append(
+            f"'{heading}': '{_snippet(item.text)}' states {found}, which the request doesn't; marked to be confirmed."
+        )
+    return item.model_copy(update=updates) if updates else item
+
+
+def _mark_paragraph(paragraph: str, heading: str, context: _FactContext, warnings: list[str]) -> str:
+    spans = invented_spans(paragraph, context)
+    if not spans:
+        return paragraph
+    warnings.append(f"'{heading}': a sentence states facts the request doesn't; marked to be confirmed.")
+    return _with_marks(paragraph, spans)
+
+
+def _with_marks(text: str, spans: Sequence[tuple[int, int]]) -> str:
+    """`text` with " (to be confirmed)" after each span, unless one is already there."""
+    for start, end in reversed(spans):
+        if not text[end:].lstrip().casefold().startswith(_TBC_MARK.strip().casefold()):
+            text = text[:end] + _TBC_MARK + text[end:]
+    return text
+
+
+# --------------------------------------------------------------------------- suggestions the reader can see
+
+
+def introduce_suggestions(
+    sections: Sequence[Section], request_text: str, title: str | None = None
+) -> tuple[list[Section], list[str]]:
+    """Fallback after the review: labels are not printed, so a section whose suggested rows state figures,
+    dates or names the request doesn't must say they are proposed. If neither its heading nor its text
+    does (propose, recommend, suggest, estimate), one short intro line is added. The heading, which the
+    user may have chosen, is never renamed."""
+    context = _FactContext.build(request_text, sections, title)
+    warnings: list[str] = []
+    result: list[Section] = []
+    for section in sections:
+        if section.kind == "body" and _suggestions_need_intro(section, context):
+            intro = _intro_line(section)
+            section = section.model_copy(update={"paragraphs": [intro, *section.paragraphs]})
+            warnings.append(f"'{section.heading}': its suggested figures were not introduced as proposals; "
+                            f"added '{intro}'")
+        result.append(section)
+    return result, warnings
+
+
+def _suggestions_need_intro(section: Section, context: _FactContext) -> bool:
+    if presents_as_proposal(section):
         return False
-    own_share = shares[index][item.type]
     return any(
-        shares[other].get(item.type, 0.0) > own_share
-        and any(_same_record(item, candidate) for candidate in _all_items(sections[other]))
-        for other in range(len(sections))
-        if other != index
+        item.label in _INTRODUCED_LABELS and any(
+            invented_spans(value, context) for value in (item.text, item.owner, item.due, item.value) if value
+        )
+        for item in _all_items(section)
     )
 
 
-def _type_shares(section: Section) -> dict[str, float]:
-    items = list(_all_items(section))
-    counts = Counter(item.type for item in items)
-    return {item_type: count / len(items) for item_type, count in counts.items()}
+def _intro_line(section: Section) -> str:
+    labels = {item.label for item in _all_items(section) if item.label in _INTRODUCED_LABELS}
+    if labels == {"Illustrative"}:
+        return "Illustrative figures, for discussion:"
+    heading = section.heading.strip()
+    first = heading.split(maxsplit=1)[0] if heading else ""
+    name = heading if first.isupper() else heading[:1].lower() + heading[1:]  # keep "KPI targets" as is
+    return f"Proposed {name}, for approval:"
 
 
-def _same_record(first: Item, second: Item) -> bool:
-    if first.type != second.type or second.kind != "record":
-        return False
-    if first.source_quote and second.source_quote:
-        if _match_key(first.source_quote) == _match_key(second.source_quote):
-            return True
-    first_text, second_text = _match_key(first.text), _match_key(second.text)
-    return bool(first_text and second_text) and (first_text in second_text or second_text in first_text)
+# --------------------------------------------------------------------------- advisory notes
 
 
-def _match_key(text: str) -> str:
-    return normalize_text(text).strip(_EDGE_PUNCTUATION)
-
-
-def _rows(section: Section) -> list[Item]:
-    return section.table.rows if section.table is not None else []
-
-
-# --------------------------------------------------------------------------- final gate
-
-
-def check_gate(sections: Sequence[Section], analysis: Analysis) -> list[str]:
-    """Final checks before rendering; any failure means no document is delivered."""
-    failures: list[str] = []
-    covered = {item_id for section in sections for item_id in section.covers}
-    covered |= analysis.covered_by_assumptions()
-    for requested in analysis.requested_items:
-        if requested.id not in covered:
-            failures.append(
-                f"Requested item {requested.id} ('{_snippet(requested.description)}') is not covered."
-            )
-
-    for section in sections:
-        for item in _all_items(section):
-            # An assumption ID explains a proposal's basis; it does not replace the visible label.
-            if item.kind == "proposal" and item.label is None:
-                failures.append(
-                    f"'{section.heading}': proposal '{_snippet(item.text)}' has no label "
-                    "(Proposed, Recommended, Potential or Illustrative)."
-                )
-        if section.required and _contains_filler(section):
-            failures.append(f"Required section '{section.heading}' contains placeholder text.")
-    return failures
-
-
-def _all_items(section: Section) -> Iterator[Item]:
-    yield from section.items
-    if section.table is not None:
-        yield from section.table.rows
-
-
-def _contains_filler(section: Section) -> bool:
-    texts = [*section.paragraphs, *(item.text for item in _all_items(section))]
-    return any(marker in normalize_text(text) for text in texts for marker in _FILLER_MARKERS)
-
-
-# --------------------------------------------------------------------------- paragraph support
-
-
-@dataclass
-class SentenceRemoval:
-    """Sections after unsupported sentences were removed, and what was removed (heading, sentence)."""
-
-    sections: list[Section]
-    removed: list[tuple[str, str]] = field(default_factory=list)
-    emptied_headings: list[str] = field(default_factory=list)
-
-
-def unsupported_sentences(
-    sections: Sequence[Section], request_text: str, threshold: float
+def advisory_notes(
+    sections: Sequence[Section], analysis: Analysis, request_text: str, threshold: float
 ) -> dict[str, list[str]]:
-    """Paragraph sentences whose content words are mostly not in the request, per section id.
+    """Hints for the revise call, per section id. They may be wrong; nothing is changed because of them."""
+    notes: dict[str, list[str]] = {}
 
-    Paragraphs are grounded like records: a sentence is unsupported when fewer than `threshold` of its
-    content words (names, numbers, dates and other non-stopwords) appear in the request.
-    """
+    def add(section_id: str, note: str) -> None:
+        notes.setdefault(section_id, []).append(note)
+
+    context = _FactContext.build(request_text, sections, analysis.title)
+    # Only a record (minutes, a report of what happened) must be supported sentence by sentence. A plan or
+    # proposal is expected to add approach content; its invented names, numbers and dates are still caught
+    # by the hard rule.
+    record = analysis.category != "planning"
     source = readings_of(request_text)
-    found: dict[str, list[str]] = {}
+    end = derived_end_date(request_text)
+    stated = FactSource.from_text(request_text)
+
     for section in sections:
-        if section.missing_source_note is not None:
+        sid = section.id
+        if section.kind == "questions":
             continue
-        flagged = [
-            sentence
-            for paragraph in section.paragraphs
-            for sentence in split_sentences(paragraph)
-            if _is_unsupported(sentence, source, threshold)
-        ]
-        if flagged:
-            found[section.task_id] = flagged
-    return found
-
-
-def remove_unsupported_sentences(
-    sections: Sequence[Section], request_text: str, threshold: float
-) -> SentenceRemoval:
-    """Remove sentences still unsupported after repair. A section left empty gets the missing-source note."""
-    source = readings_of(request_text)
-    return _remove_sentences(sections, lambda _section, sentence: _is_unsupported(sentence, source, threshold))
-
-
-def remove_meta_sentences(sections: Sequence[Section], purposes: dict[str, str], request_text: str) -> SentenceRemoval:
-    """Remove sentences that still describe the document, request or task after repair."""
-    source = readings_of(request_text)
-    return _remove_sentences(
-        sections, lambda section, sentence: _is_meta(sentence, purposes.get(section.task_id, ""), source)
-    )
-
-
-def _remove_sentences(sections: Sequence[Section], should_remove) -> SentenceRemoval:
-    result = SentenceRemoval(sections=[])
-    for section in sections:
-        removed: list[str] = []
-        paragraphs: list[str] = []
+        if section.kind == "assumptions":  # suggestions by nature: only an unstated date or figure is noted
+            for item in section.items:
+                spans = invented_spans(item.text, context)
+                if spans:
+                    found = ", ".join(f"'{item.text[s:e]}'" for s, e in spans)
+                    add(sid, f'"{_snippet(item.text)}" states {found}, which neither the request nor the derived '
+                             "dates give; an assumption is a planning choice, not a computed date or figure.")
+            continue
         for paragraph in section.paragraphs:
-            sentences = split_sentences(paragraph)
-            kept = [s for s in sentences if not should_remove(section, s)]
-            removed.extend(s for s in sentences if s not in kept)
-            if kept:
-                paragraphs.append(paragraph if len(kept) == len(sentences) else " ".join(kept))
-        if not removed or section.missing_source_note is not None:
-            result.sections.append(section)
-            continue
-        result.removed.extend((section.heading, sentence) for sentence in removed)
-        section = section.model_copy(update={"paragraphs": paragraphs})
-        if not is_substantive(section, set()):
-            section = _with_missing_source_note(section)
-            result.emptied_headings.append(section.heading)
-        result.sections.append(section)
-    return result
+            for sentence in split_sentences(paragraph):
+                if _is_meta(sentence):
+                    add(sid, f'"{sentence}" describes the document or the request, not the subject.')
+                elif record and _is_unsupported(sentence, source, threshold):
+                    add(sid, f'"{sentence}" is mostly not in the request; keep only stated facts.')
+        for text in _texts(section):
+            spans = invented_spans(text, context)
+            if spans and not _labelled_text(section, text):
+                found = ", ".join(f"'{text[s:e]}'" for s, e in spans)
+                add(sid, f"{found} is not in the request; label the item as a suggestion or use the request's facts.")
+            if end is not None:
+                for found_date in full_dates(text):
+                    if found_date > end.end and not _date_stated(found_date, stated):
+                        add(sid, f'"{_snippet(text)}" gives {format_date(found_date)}, after the end date '
+                                 f"{format_date(end.end)} ({format_date(end.start)} plus {end.duration}).")
+            if any(marker in normalize_text(text) for marker in _FILLER_MARKERS):
+                add(sid, f'"{_snippet(text)}" is placeholder text.')
+        if _suggestions_need_intro(section, context):
+            add(sid, "its suggested rows state figures, dates or names the request doesn't, and nothing says they "
+                     "are proposed; open the section with a short line saying so (keep the heading).")
+
+    missing = missing_request_facts(request_text, analysis.title, sections)
+    body = [section for section in sections if section.kind == "body"]
+    for fact in missing:
+        target = _best_section(fact.sentence, body)
+        if target is not None:
+            add(target.id, f'The request states "{fact.sentence}" but the document never mentions "{fact.text}".')
+    return notes
+
+
+def _texts(section: Section) -> list[str]:
+    return [*section.paragraphs, *(item.text for item in _all_items(section))]
+
+
+def _labelled_text(section: Section, text: str) -> bool:
+    return any(item.text == text and item.is_proposal for item in _all_items(section))
+
+
+def _date_stated(found: date, stated: FactSource) -> bool:
+    """A date the request itself states is never an error, even if it falls after a derived end date."""
+    return stated.supports_value(f"{found.day} {found:%B %Y}")
+
+
+def _is_meta(sentence: str) -> bool:
+    return any(pattern.search(normalize_text(sentence)) for pattern in _META_PATTERNS)
 
 
 def _is_unsupported(sentence: str, source: frozenset[str], threshold: float) -> bool:
@@ -566,20 +411,65 @@ def _is_unsupported(sentence: str, source: frozenset[str], threshold: float) -> 
     return novel >= _MIN_UNSUPPORTED_WORDS and (total - novel) / total < threshold
 
 
-def sentence_issues(found: dict[str, list[str]]) -> dict[str, list[str]]:
-    """Repair instructions for unsupported sentences, one per section."""
-    return {
-        section_id: [
-            "unsupported_fact: these sentences state things the request does not say: "
-            + " ".join(f'"{sentence}"' for sentence in sentences)
-            + " Remove them or restate only facts from the request; put any suggestion into a labelled "
-            "proposal item."
-        ]
-        for section_id, sentences in found.items()
-    }
+def _best_section(sentence: str, sections: Sequence[Section]) -> Section | None:
+    """The section sharing most content words with the sentence; ties go to the earliest required one."""
+    candidates = [s for s in sections if s.missing_source_note is None]
+    if not candidates:
+        return None
+    wanted = content_tokens(sentence)
+
+    def score(section: Section) -> tuple[int, bool]:
+        readings = readings_of(document_text(None, [section]))
+        return sum(1 for token in wanted if token & readings), section.required
+
+    return max(candidates, key=score)
 
 
-# --------------------------------------------------------------------------- request facts
+# --------------------------------------------------------------------------- completeness (hard)
+
+
+def check_completeness(sections: Sequence[Section], analysis: Analysis) -> CompletenessResult:
+    """After revision: keep sections with content; an empty optional section is dropped (partial); an empty
+    required section whose items the request gives no facts for gets a "to be confirmed" note (partial);
+    any other empty required section means a requested item is missing, which fails the run."""
+    missing_ids = {missing.item_id for missing in analysis.missing_info}
+    descriptions = {item.id: item.description for item in analysis.requested_items}
+    result = CompletenessResult(sections=[])
+
+    for section in sections:
+        heading = section.heading
+        if is_substantive(section):
+            result.sections.append(section)
+        elif section.kind != "body" and not section.required:
+            continue  # the review removed every assumption or question as a repeat
+        elif not section.required:
+            result.warnings.append(f"Optional section '{heading}' had no content and was removed.")
+            result.partial_reasons.append(f"Optional section '{heading}' was removed.")
+        elif missing_ids & set(section.covers):
+            result.sections.append(_with_missing_source_note(section))
+            result.partial_reasons.append(f"'{heading}' had no source facts in the request.")
+        else:
+            items = ", ".join(f"{i} ('{_snippet(descriptions.get(i, i))}')" for i in section.covers)
+            result.failures.append(f"Requested item {items} is still missing after review: '{heading}' is empty.")
+
+    if not result.failures and not any(s.missing_source_note is None for s in result.sections):
+        result.failures.append("No section has content, so the request cannot be met.")
+    return result
+
+
+def is_substantive(section: Section) -> bool:
+    if section.missing_source_note is not None:
+        return True
+    rows = section.table.rows if section.table is not None else []
+    return bool(section.paragraphs or section.items or rows)
+
+
+def _with_missing_source_note(section: Section) -> Section:
+    note = f"No information for '{section.heading}' was provided in the request — to be confirmed."
+    return section.model_copy(update={"paragraphs": [], "items": [], "table": None, "missing_source_note": note})
+
+
+# --------------------------------------------------------------------------- request facts safety net
 
 
 def document_text(title: str | None, sections: Sequence[Section]) -> str:
@@ -595,36 +485,6 @@ def document_text(title: str | None, sections: Sequence[Section]) -> str:
 def missing_request_facts(request_text: str, title: str | None, sections: Sequence[Section]) -> list[RequestFact]:
     """Names, numbers, dates and amounts the request states that the document never mentions."""
     return missing_facts(request_facts(request_text), document_text(title, sections))
-
-
-def fact_issues(missing: Sequence[RequestFact], sections: Sequence[Section]) -> dict[str, list[str]]:
-    """Repair instructions for missing facts, each sent to the section sharing most words with its sentence."""
-    candidates = [s for s in sections if s.missing_source_note is None]
-    if not candidates:
-        return {}
-    by_sentence: dict[str, list[str]] = {}
-    for fact in missing:
-        by_sentence.setdefault(fact.sentence, []).append(fact.text)
-    issues: dict[str, list[str]] = {}
-    for sentence, texts in by_sentence.items():
-        section = _best_section(sentence, candidates)
-        mentions = ", ".join(f'"{text}"' for text in texts)
-        issues.setdefault(section.task_id, []).append(
-            f'missing_requested_item: the request states "{sentence}" but the document never mentions '
-            f"{mentions}. Add it to this section using the request's exact words."
-        )
-    return issues
-
-
-def _best_section(sentence: str, sections: Sequence[Section]) -> Section:
-    """Most shared content words wins; ties go to the earliest required section."""
-    wanted = content_tokens(sentence)
-
-    def score(section: Section) -> tuple[int, bool]:
-        readings = readings_of(document_text(None, [section]))
-        return sum(1 for token in wanted if token & readings), section.required
-
-    return max(sections, key=score)  # max keeps the first of equal scores
 
 
 # --------------------------------------------------------------------------- schedule conflicts
@@ -656,239 +516,19 @@ def schedule_conflicts(analysis: Analysis, request_text: str) -> list[str]:
     return conflicts
 
 
-# --------------------------------------------------------------------------- restated requests
+# --------------------------------------------------------------------------- helpers
 
 
-@dataclass(frozen=True)
-class _Restatement:
-    sentence: str
-    shared: int  # the item's content words found in the sentence
-    coverage: float  # share of the sentence's content words the item repeats
-    new_words: int  # the item's content words found nowhere in the request
+def _all_items(section: Section) -> Iterator[Item]:
+    yield from section.items
+    if section.table is not None:
+        yield from section.table.rows
 
 
-def _request_sentences(request_text: str) -> tuple[tuple[str, frozenset[str], int], ...]:
-    return tuple(
-        (sentence, readings_of(sentence), len(content_tokens(sentence)))
-        for sentence in split_sentences(request_text)
-    )
+def _match_key(text: str) -> str:
+    return normalize_text(text).strip(_EDGE_PUNCTUATION)
 
 
-def _restatement(
-    text: str, readings: frozenset[str], sentences: tuple[tuple[str, frozenset[str], int], ...]
-) -> _Restatement | None:
-    """The request sentence an item repeats most, if any."""
-    tokens = content_tokens(text)
-    if not tokens or not sentences:
-        return None
-    new_words = sum(1 for token in tokens if not token & readings)
-    best: _Restatement | None = None
-    for sentence, sentence_readings, size in sentences:
-        shared = sum(1 for token in tokens if token & sentence_readings)
-        if size and (best is None or shared > best.shared):
-            best = _Restatement(sentence, shared, min(1.0, shared / size), new_words)
-    return best
+def _snippet(text: str) -> str:
+    return text if len(text) <= _SNIPPET_CHARS else f"{text[:_SNIPPET_CHARS]}..."
 
-
-def restated_proposal_issues(sections: Sequence[Section], request_text: str) -> dict[str, list[str]]:
-    """Suggestions that restate a request sentence but add claims or benefits to it."""
-    readings, sentences = readings_of(request_text), _request_sentences(request_text)
-    issues: dict[str, list[str]] = {}
-    for section in sections:
-        for item in _all_items(section):
-            if item.kind != "proposal" or item.type == "risk" or _is_risk(item, section.heading):
-                continue
-            match = _restatement(item.text, readings, sentences)
-            if (
-                match
-                and match.shared >= _RESTATE_MIN_SHARED
-                and match.coverage >= _RESTATE_MIN_COVERAGE
-                and match.new_words > _RESTATE_MAX_NEW_WORDS
-            ):
-                issues.setdefault(section.task_id, []).append(
-                    f'unsupported_fact: "{item.text}" restates the request ("{match.sentence}") but adds claims. '
-                    "Make it a record that copies the request's words into source_quote, and put any "
-                    "suggestion in a separate labelled item."
-                )
-    return issues
-
-
-# --------------------------------------------------------------------------- meta text
-
-
-def meta_sentences(
-    sections: Sequence[Section], purposes: dict[str, str], request_text: str
-) -> dict[str, list[str]]:
-    """Paragraph sentences that describe the document, the request or the task, per section id."""
-    source = readings_of(request_text)
-    found: dict[str, list[str]] = {}
-    for section in sections:
-        if section.missing_source_note is not None:
-            continue
-        purpose = purposes.get(section.task_id, "")
-        flagged = [
-            sentence
-            for paragraph in section.paragraphs
-            for sentence in split_sentences(paragraph)
-            if _is_meta(sentence, purpose, source)
-        ]
-        if flagged:
-            found[section.task_id] = flagged
-    return found
-
-
-def _is_meta(sentence: str, purpose: str, source: frozenset[str]) -> bool:
-    """A meta pattern, or most of the sentence's own words (those not in the request) copy the purpose."""
-    if any(pattern.search(normalize_text(sentence)) for pattern in _META_PATTERNS):
-        return True
-    own = [token for token in content_tokens(sentence) if not token & source]
-    if len(own) < _MIN_PURPOSE_WORDS or not purpose:
-        return False
-    purpose_readings = readings_of(purpose)
-    return sum(1 for token in own if token & purpose_readings) / len(own) >= _PURPOSE_MATCH
-
-
-def meta_issues(found: dict[str, list[str]]) -> dict[str, list[str]]:
-    return {
-        section_id: [
-            "quality: these sentences describe the document, the request or the task instead of the subject: "
-            + " ".join(f'"{sentence}"' for sentence in sentences)
-            + " Remove them and write about the subject itself."
-        ]
-        for section_id, sentences in found.items()
-    }
-
-
-# --------------------------------------------------------------------------- dates after the derived end
-
-
-@dataclass(frozen=True)
-class LateDate:
-    section_id: str
-    heading: str
-    text: str
-    found: date
-
-
-def late_dates(sections: Sequence[Section], end: DerivedEnd | None) -> list[LateDate]:
-    """Dates in items (text and due) or paragraph sentences that fall after the derived end date."""
-    if end is None:
-        return []
-    late: list[LateDate] = []
-    for section in sections:
-        texts = [value for item in _all_items(section) for value in (item.text, item.due) if value]
-        texts += [sentence for paragraph in section.paragraphs for sentence in split_sentences(paragraph)]
-        for text in texts:
-            late.extend(
-                LateDate(section.task_id, section.heading, text, found)
-                for found in full_dates(text)
-                if found > end.end
-            )
-    return late
-
-
-def late_date_issues(late: Sequence[LateDate], end: DerivedEnd | None) -> dict[str, list[str]]:
-    issues: dict[str, list[str]] = {}
-    for entry in late:
-        assert end is not None
-        issues.setdefault(entry.section_id, []).append(
-            f'contradiction: "{entry.text}" gives {format_date(entry.found)}, after {format_date(end.end)}, '
-            f"the end date derived from the request ({format_date(end.start)} plus {end.duration}). Move it "
-            f"on or before {format_date(end.end)}."
-        )
-    return issues
-
-
-def describe_late_date(entry: LateDate, end: DerivedEnd) -> str:
-    return (
-        f"'{entry.heading}': '{_snippet(entry.text)}' gives {format_date(entry.found)}, after the end date "
-        f"{format_date(end.end)} ({format_date(end.start)} plus {end.duration})."
-    )
-
-
-# --------------------------------------------------------------------------- unlabelled suggestions
-
-
-def unlabelled_issues(sections: Sequence[Section]) -> dict[str, list[str]]:
-    issues: dict[str, list[str]] = {}
-    for section in sections:
-        for item in _all_items(section):
-            if item.kind == "proposal" and item.label is None:
-                issues.setdefault(section.task_id, []).append(
-                    f'unlabelled_proposal: "{item.text}" is a suggestion without a label; give it exactly one '
-                    'of "Proposed", "Recommended", "Potential" or "Illustrative".'
-                )
-    return issues
-
-
-def label_unlabelled(sections: Sequence[Section]) -> tuple[list[Section], list[str]]:
-    """Last resort before the gate: a suggestion still unlabelled after repair is labelled "Proposed"."""
-    result: list[Section] = []
-    warnings: list[str] = []
-
-    def labelled(items: Sequence[Item], heading: str) -> list[Item]:
-        fixed = []
-        for item in items:
-            if item.kind == "proposal" and item.label is None:
-                warnings.append(f"'{heading}': suggestion '{_snippet(item.text)}' had no label; labelled Proposed.")
-                item = item.model_copy(update={"label": _DEFAULT_LABEL})
-            fixed.append(item)
-        return fixed
-
-    for section in sections:
-        table = section.table
-        if table is not None:
-            table = table.model_copy(update={"rows": labelled(table.rows, section.heading)})
-        result.append(section.model_copy(update={"items": labelled(section.items, section.heading), "table": table}))
-    return result, warnings
-
-
-# --------------------------------------------------------------------------- all code findings
-
-
-@dataclass
-class CodeFindings:
-    """Everything code found before review; `issues` are repair instructions per section id."""
-
-    unsupported: dict[str, list[str]]
-    meta: dict[str, list[str]]
-    missing: list[RequestFact]
-    restated: dict[str, list[str]]
-    late: list[LateDate]
-    unlabelled: dict[str, list[str]]
-    issues: dict[str, list[str]]
-
-    def summary(self) -> str:
-        count = lambda found: sum(len(values) for values in found.values())  # noqa: E731
-        return (
-            f"code findings: {count(self.unsupported)} unsupported sentence(s), {count(self.meta)} meta "
-            f"sentence(s), {len(self.missing)} missing request fact(s), {count(self.restated)} restated "
-            f"suggestion(s), {len(self.late)} late date(s), {count(self.unlabelled)} unlabelled suggestion(s)"
-        )
-
-
-def collect_code_findings(
-    sections: Sequence[Section], analysis: Analysis, plan: Plan, request_text: str, threshold: float
-) -> CodeFindings:
-    """Run every deterministic check; the pipeline sends the issues to repair (reviewer-flagged first)."""
-    purposes = {task.id: task.purpose for task in plan.tasks}
-    meta = meta_sentences(sections, purposes, request_text)
-    meta_set = {(sid, sentence) for sid, sentences in meta.items() for sentence in sentences}
-    unsupported = {
-        sid: kept
-        for sid, sentences in unsupported_sentences(sections, request_text, threshold).items()
-        if (kept := [sentence for sentence in sentences if (sid, sentence) not in meta_set])
-    }
-    missing = missing_request_facts(request_text, analysis.title, sections)
-    restated = restated_proposal_issues(sections, request_text)
-    end = derived_end_date(request_text)
-    late = late_dates(sections, end)
-    unlabelled = unlabelled_issues(sections)
-    issues: dict[str, list[str]] = {}
-    for found in (
-        meta_issues(meta), sentence_issues(unsupported), fact_issues(missing, sections), restated,
-        late_date_issues(late, end), unlabelled,
-    ):
-        for section_id, problems in found.items():
-            issues.setdefault(section_id, []).extend(problems)
-    return CodeFindings(unsupported, meta, missing, restated, late, unlabelled, issues)

@@ -1,33 +1,37 @@
-"""Orchestrates one request end to end and is the only place that decides success / partial / failed."""
+"""Orchestrates one request end to end and is the only place that decides success / partial / failed.
+
+screen → analyze (1 call) → draft (1 call, 2 if large) → tidy + Assumptions and Open Questions sections
++ code notes → review and revise the whole document (1 call) → tidy + intro line for unintroduced
+suggestions + hard fact rule → questions for fields left To be confirmed → completeness → request facts
+still missing (warnings) → render.
+
+The run fails only when: the input is rejected, it is not a document request, the provider fails or the
+daily quota is used up, or a requested item is still missing after revision. Everything else is success,
+or partial with warnings.
+"""
 
 import logging
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Protocol
 
-from app.agent.executor import TaskOutcome, execute_plan
-from app.agent.planner import PlanRejected, analyze, finalize_plan
-from app.agent.review import ReviewIncomplete, review_and_repair
+from app.agent.closing import complete_open_questions, with_closing_sections
+from app.agent.drafter import draft
+from app.agent.planner import analyze, build_plan
+from app.agent.review import RevisionOutcome, revise
 from app.config import Settings
 from app.docx_builder import DocumentNotes, RenderError
-from app.facts import derived_end_date
 from app.grounding import (
-    CodeFindings,
+    advisory_notes,
     check_completeness,
-    check_gate,
-    collect_code_findings,
-    describe_late_date,
-    ground_sections,
-    label_unlabelled,
-    late_dates,
+    enforce_stated_facts,
+    introduce_suggestions,
     missing_request_facts,
-    remove_duplicate_records,
-    remove_meta_sentences,
-    remove_unsupported_sentences,
     schedule_conflicts,
+    tidy_sections,
 )
 from app.guardrails import InputRejected, screen_request
-from app.llm import DailyLimitReached, LLMClient, LLMError, RequestBudget
+from app.llm import RECOVERED, DailyLimitReached, LLMClient, LLMError, RequestBudget
 from app.schemas import (
     AgentResponse,
     Analysis,
@@ -47,12 +51,11 @@ HTTP_NOT_A_DOCUMENT = 422
 HTTP_DAILY_LIMIT = 429
 HTTP_FAILED = 502
 
-CODE_STEPS = (
-    ("ground", "Check facts against the request"),
-    ("review", "Review sections"),
-    ("repair", "Repair and verify flagged sections"),
-    ("gate", "Completeness gate"),
-    ("render", "Render the Word document"),
+STEPS = (
+    ("draft", "Draft every section", "llm"),
+    ("revise", "Review and revise", "llm"),
+    ("check", "Check facts and coverage", "code"),
+    ("render", "Render the Word document", "code"),
 )
 
 
@@ -86,7 +89,8 @@ class _Run:
 
     budget: RequestBudget
     analysis: Analysis | None = None
-    task_reports: list[TaskReport] = field(default_factory=list)
+    plan: Plan | None = None
+    delivered_ids: set[str] = field(default_factory=set)
     step_status: dict[str, TaskStatus] = field(default_factory=dict)
     step_detail: dict[str, str] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
@@ -99,7 +103,7 @@ class _Run:
 
 
 class AgentPipeline:
-    """analyze → plan → execute → ground → completeness → review/repair → gate → render."""
+    """analyze → draft → review and revise → code checks → render."""
 
     def __init__(self, client: LLMClient, renderer: Renderer, settings: Settings) -> None:
         self._client = client
@@ -136,50 +140,57 @@ class AgentPipeline:
         if not analysis.is_document_request:
             reason = analysis.refusal_reason or "The request is not asking for a document."
             raise _StepFailed(f"Not a document request: {reason}", HTTP_NOT_A_DOCUMENT)
+        plan = build_plan(analysis)
+        run.plan = plan
+        logger.info(
+            "Analysis: requested %s; missing_info %s; %d assumption(s)",
+            [f"{i.id} {i.description}" for i in analysis.requested_items],
+            [f"{m.item_id}: {m.detail}" for m in analysis.missing_info], len(analysis.assumptions),
+        )
 
-        try:
-            plan, analysis = finalize_plan(analysis, request_text, client, budget, settings)
-        except (PlanRejected, LLMError) as exc:
-            raise _StepFailed(f"Could not build a valid plan: {exc.reason}") from exc
-        run.analysis = analysis
         conflicts = schedule_conflicts(analysis, request_text)
         for conflict in conflicts:
             run.warnings.append(f"Conflict in the request: {conflict}")
             run.partial_reasons.append(f"The request contradicts itself: {conflict}")
 
-        outcomes = execute_plan(plan, analysis, request_text, client, budget, settings)
-        run.task_reports = [_task_report(outcome) for outcome in outcomes]
-        sections = self._collect_sections(run, outcomes)
+        try:
+            sections = draft(plan, analysis, request_text, client, budget, settings)
+        except LLMError as exc:
+            run.step("draft", "failed", exc.reason)
+            raise _StepFailed(f"Could not draft the document: {exc.reason}") from exc
+        run.step("draft", "done")
 
-        grounded = ground_sections(sections, analysis, request_text)
-        run.warnings.extend(grounded.warnings)
-        completeness = check_completeness(grounded.sections, grounded.emptied_section_ids, analysis)
+        # The review sees the document as the reader will, closing sections included, and removes repeats.
+        sections = with_closing_sections(analysis, plan, tidy_sections(sections), conflicts)
+        notes = advisory_notes(sections, analysis, request_text, settings.paragraph_support_threshold)
+        for section_id, found in notes.items():
+            for note in found:
+                logger.info("Code note for %s: %s", section_id, note)
+        revision = revise(sections, notes, plan, analysis, request_text, client, budget, settings)
+        self._record_revision(run, revision, notes)
+
+        sections, intro_warnings = introduce_suggestions(tidy_sections(revision.sections), request_text, analysis.title)
+        run.warnings.extend(intro_warnings)
+        sections, fact_warnings = enforce_stated_facts(sections, request_text, analysis.title)
+        run.warnings.extend(fact_warnings)
+        sections = complete_open_questions(sections)
+        completeness = check_completeness(sections, analysis)
         run.warnings.extend(completeness.warnings)
         run.partial_reasons.extend(completeness.partial_reasons)
+        sections = completeness.sections
+        run.delivered_ids = {section.id for section in sections if section.missing_source_note is None}
         if completeness.failures:
-            run.step("ground", "failed", completeness.failures[0])
+            run.step("check", "failed", completeness.failures[0])
             raise _StepFailed(" ".join(completeness.failures))
+        run.step("check", "done", f"{len(fact_warnings)} fact(s) marked to be confirmed")
 
-        findings = collect_code_findings(
-            completeness.sections, analysis, plan, request_text, settings.paragraph_support_threshold
-        )
-        run.step("ground", "done", findings.summary())
-
-        sections = self._review(run, completeness.sections, plan, analysis, request_text, findings.issues)
-        sections, duplicate_warnings = remove_duplicate_records(sections)
-        run.warnings.extend(duplicate_warnings)
-        sections, notes = self._apply_code_fallbacks(
-            run, sections, analysis, plan, request_text, conflicts, findings
-        )
-
-        gate_failures = check_gate(sections, analysis)
-        if gate_failures:
-            run.step("gate", "failed", gate_failures[0])
-            raise _StepFailed("Completeness gate failed: " + " ".join(gate_failures))
-        run.step("gate", "done")
+        # The document reads as the user's own, so code findings stay in the warnings, not in the text.
+        for fact in missing_request_facts(request_text, analysis.title, sections):
+            run.warnings.append(f"'{fact.text}' from the request is not in the document.")
+        notes_for_reader = DocumentNotes(conflicts=tuple(conflicts), closing_built=True)
 
         try:
-            document_name = self._renderer(analysis, sections, notes)
+            document_name = self._renderer(analysis, sections, notes_for_reader)
         except RenderError as exc:
             logger.warning("Rendering failed: %s", exc)
             run.step("render", "failed", str(exc))
@@ -187,119 +198,21 @@ class AgentPipeline:
         run.step("render", "done")
         return document_name, sections
 
-    def _collect_sections(self, run: _Run, outcomes: Sequence[TaskOutcome]) -> list[Section]:
-        """Apply task-level rules: a required task not done fails the run; optional ones make it partial."""
-        required_failures = [o for o in outcomes if o.task.required and o.status != "done"]
-        if required_failures:
-            first = required_failures[0]
-            raise _StepFailed(
-                f"Required task {first.task.id} '{first.task.title}' {first.status}: {first.detail}"
-            )
-        for outcome in outcomes:
-            if outcome.status != "done":
-                run.partial_reasons.append(f"Optional section '{outcome.task.title}' {outcome.status}.")
-                run.warnings.append(f"Optional section '{outcome.task.title}' omitted: {outcome.detail}")
-        return [outcome.section for outcome in outcomes if outcome.section is not None]
-
-    def _apply_code_fallbacks(
-        self,
-        run: _Run,
-        sections: list[Section],
-        analysis: Analysis,
-        plan: Plan,
-        request_text: str,
-        conflicts: list[str],
-        findings: CodeFindings,
-    ) -> tuple[list[Section], DocumentNotes]:
-        """After repair, code fixes what is still wrong; nothing is dropped silently.
-
-        Meta sentences are removed (warning); unsupported sentences are removed (warning and listed in the
-        document); unlabelled suggestions become "Proposed" (warning); dates after the derived end date make
-        the run partial; request facts still missing are shown verbatim under "Key details".
-        """
-        purposes = {task.id: task.purpose for task in plan.tasks}
-        meta = remove_meta_sentences(sections, purposes, request_text)
-        for heading, sentence in meta.removed:
-            run.warnings.append(f"'{heading}': removed a sentence about the document, not the subject: '{sentence}'")
-        removal = remove_unsupported_sentences(
-            meta.sections, request_text, self._settings.paragraph_support_threshold
-        )
-        for heading, sentence in removal.removed:
-            run.warnings.append(f"'{heading}': removed a sentence not supported by the request: '{sentence}'")
-        for heading in [*meta.emptied_headings, *removal.emptied_headings]:
-            run.partial_reasons.append(f"'{heading}' had no content supported by the request.")
-        drafted = sum(len(found) for found in findings.unsupported.values())
-        if drafted or removal.removed:
-            run.warnings.append(
-                f"Paragraph check: {drafted} unsupported sentence(s) in the draft; "
-                f"{len(removal.removed)} still unsupported after review and removed."
-            )
-        drafted_meta = sum(len(found) for found in findings.meta.values())
-        if drafted_meta or meta.removed:
-            run.warnings.append(
-                f"Meta check: {drafted_meta} sentence(s) about the document in the draft; "
-                f"{len(meta.removed)} still there after review and removed."
-            )
-
-        sections, label_warnings = label_unlabelled(removal.sections)
-        run.warnings.extend(label_warnings)
-
-        end = derived_end_date(request_text)
-        for entry in late_dates(sections, end):
-            assert end is not None
-            run.warnings.append(f"Date after the end derived from the request: {describe_late_date(entry, end)}")
-            run.partial_reasons.append(f"'{entry.heading}' has a date after the end derived from the request.")
-
-        still_missing = missing_request_facts(request_text, analysis.title, sections)
-        for fact in still_missing:
-            run.warnings.append(f"'{fact.text}' from the request was added under 'Key details from the request'.")
-        key_details = tuple(dict.fromkeys(fact.sentence for fact in still_missing))
-        notes = DocumentNotes(
-            conflicts=tuple(conflicts), key_details=key_details, removed_sentences=tuple(removal.removed)
-        )
-        return sections, notes
-
-    def _review(
-        self,
-        run: _Run,
-        sections: list[Section],
-        plan: Plan,
-        analysis: Analysis,
-        request_text: str,
-        code_issues: dict[str, list[str]],
-    ) -> list[Section]:
-        """Mandatory review; unresolved material issues fail required sections and drop optional ones."""
-        try:
-            review = review_and_repair(
-                sections, plan, analysis, request_text, self._client, run.budget, self._settings,
-                code_issues,
-            )
-        except ReviewIncomplete as exc:
-            run.step("review", "failed", exc.reason)
-            raise _StepFailed(exc.reason) from exc
-        run.step("review", "done")
-        run.warnings.extend(review.warnings)
-        repaired = ", ".join(review.repaired_ids)
-        run.step("repair", "done", f"repaired {repaired}" if repaired else "no material issues")
-
-        kept: list[Section] = []
-        for section in review.sections:
-            problems = review.unresolved.get(section.task_id)
-            if not problems:
-                kept.append(section)
-            elif section.required:
-                run.step("repair", "failed", f"'{section.heading}': {problems[0]}")
-                raise _StepFailed(f"Unresolved issue in required section '{section.heading}': {problems[0]}")
-            else:
-                run.partial_reasons.append(f"Optional section '{section.heading}' removed after review.")
-                run.warnings.append(f"Optional section '{section.heading}' removed: {problems[0]}")
-        return kept
+    def _record_revision(self, run: _Run, revision: RevisionOutcome, notes: dict[str, list[str]]) -> None:
+        run.warnings.extend(revision.warnings)
+        noted = sum(len(found) for found in notes.values())
+        if not revision.ran:
+            run.step("revise", "failed", revision.warnings[0] if revision.warnings else None)
+            run.partial_reasons.append("The review step did not run, so the draft was not self-checked.")
+            return
+        changed = ", ".join(revision.changed_ids) or "none"
+        run.step("revise", "done", f"{noted} code note(s); sections changed: {changed}")
+        for change in revision.changes:
+            logger.info("Revise: %s", change)
 
     def _summary(self, run: _Run, sections: Sequence[Section], status: RunStatus) -> str:
-        title = run.analysis.title if run.analysis else "document"
-        done = sum(1 for report in run.task_reports if report.status == "done")
-        planned = len(run.task_reports)
-        text = f"Created '{title}' with {len(sections)} sections ({done}/{planned} planned tasks done)."
+        title = run.analysis.title if run.analysis and run.analysis.title else "document"
+        text = f"Created '{title}' with {len(sections)} sections."
         if status == "partial":
             text += " Some content is incomplete: " + " ".join(run.partial_reasons)
         return text
@@ -315,14 +228,16 @@ class AgentPipeline:
         calls = run.budget.calls
         usage = UsageReport(
             llm_calls=len(calls),
-            failed_attempts=sum(1 for call in calls if call.outcome != "ok"),
+            failed_attempts=sum(1 for call in calls if call.outcome not in ("ok", RECOVERED)),
             tokens_used=run.budget.tokens_used,
             duration_s=round(run.budget.elapsed_s, 2),
+            wait_s=round(run.budget.waited_s, 2),
+            cached_tokens=run.budget.cached_tokens,
         )
         response = AgentResponse(
             status=status,
             message=message,
-            title=run.analysis.title if run.analysis else None,
+            title=(run.analysis.title or None) if run.analysis else None,
             plan=self._plan_report(run),
             warnings=list(dict.fromkeys(run.warnings)),
             usage=usage,
@@ -330,30 +245,29 @@ class AgentPipeline:
         return PipelineResult(response=response, http_status=http_status, document_name=document_name)
 
     def _plan_report(self, run: _Run) -> list[TaskReport]:
-        """LLM-planned tasks followed by the code-appended steps; steps never reached show as skipped."""
-        if not run.task_reports:
+        """The planned sections, then the pipeline steps; steps never reached show as skipped."""
+        if run.plan is None:
             return []
+        rendered = run.step_status.get("render") == "done"
+        sections = [
+            TaskReport(
+                id=planned.id,
+                title=planned.title,
+                tool="table" if planned.table else "section",
+                required=planned.required,
+                status="done" if rendered and planned.id in run.delivered_ids else "skipped",
+            )
+            for planned in run.plan.sections
+        ]
         steps = [
             TaskReport(
                 id=step_id,
                 title=title,
-                tool="code",
+                tool=tool,
                 required=True,
                 status=run.step_status.get(step_id, "skipped"),
                 detail=run.step_detail.get(step_id),
             )
-            for step_id, title in CODE_STEPS
+            for step_id, title, tool in STEPS
         ]
-        return [*run.task_reports, *steps]
-
-
-def _task_report(outcome: TaskOutcome) -> TaskReport:
-    task = outcome.task
-    return TaskReport(
-        id=task.id,
-        title=task.title,
-        tool=task.tool,
-        required=task.required,
-        status=outcome.status,
-        detail=outcome.detail,
-    )
+        return [*sections, *steps]

@@ -38,8 +38,9 @@ document that fails its own checks is never delivered.
 ## How it works
 
 Turns a plain-language request ("Create meeting minutes for…", "Draft a proposal for…") into a finished
-Word document. The agent **plans** the sections, **writes** each one with an LLM, **checks** every fact
-against the request, **reviews and repairs** its own output, and only then **renders** a `.docx`.
+Word document in three LLM calls: it **analyses** the request into an outline, **drafts the whole
+document** in one reply, then **reviews and revises** its own draft once, guided by notes from code
+checks. Code then enforces the one hard rule (no unlabelled invented facts) and **renders** a `.docx`.
 
 - **API:** FastAPI at `http://localhost:8000` (Swagger UI at `/docs`).
 - **UI:** a small chat page at `http://localhost:8000`, named *Lavender*.
@@ -76,8 +77,9 @@ python -m uvicorn app.main:app --reload
 - Swagger: http://localhost:8000/docs, then `POST /agent` with `{"request": "..."}`.
 - Health: http://localhost:8000/health (no LLM call).
 
-On the free tier a short document takes about 2 minutes and a 6-section one up to about 6 minutes,
-mostly waiting for Groq's per-minute token limit (see [Budgets](#budgets-sized-for-the-groq-free-tier)).
+A run makes 3 LLM calls (4 if a long draft is split, at most one retry each). The target is under 2
+minutes on the free tier; most of any remaining time is waiting for Groq's per-minute token limit, which
+the result card shows (see [Budgets](#budgets-sized-for-the-groq-free-tier)).
 
 ## Run the tests (offline, no API key)
 
@@ -91,7 +93,7 @@ python -m pytest
 
 | Endpoint | Purpose |
 |---|---|
-| `POST /agent` | Body `{"request": "..."}`. Returns status, message, plan (every task and code step with ✓/✕/–), warnings, usage (calls, tokens, seconds, failed attempts) and `document_url` |
+| `POST /agent` | Body `{"request": "..."}`. Returns status, message, plan (every task and code step with ✓/✕/–), warnings, usage (calls, tokens, seconds, seconds spent waiting for the rate limit, cached tokens, failed attempts) and `document_url` |
 | `GET /documents/{name}` | Downloads a generated `.docx`. Only names the agent created are served; anything else is 404 |
 | `GET /health` | Liveness check, model name and the request-length limit |
 
@@ -109,119 +111,107 @@ python -m pytest
 ## Architecture
 
 ```
-request ─► screen ─► analyze ─► validate plan ─► execute tasks ─► ground ─► completeness
-          (code)     (1 LLM)    (code, 1 re-plan   (1 LLM call     (code)     (code)
-                                 + code merge)      per section)
-        ─► review ─► repair + verify ─► final gate ─► render .docx + reopen-verify
-           (LLM,      (LLM, ≤3 sections,  (code)        (code)
-            chunked)   then code re-ground)
+request ─► screen ─► analyze ─► draft ─► code notes ─► review + revise ─► hard rule ─► completeness ─► render
+          (code)    (1 LLM,    (1 LLM,   (code,        (1 LLM: returns    (code:       (code)         .docx +
+                    temp 0.2,  whole     advisory)     changed sections   label or                  reopen-verify
+                    seed)      document)                only)              mark TBC)
 ```
 
 | File | Job |
 |---|---|
 | `app/main.py` | FastAPI app factory, routes, static UI |
 | `app/config.py` | Typed settings from `.env`, checked at startup |
-| `app/llm.py` | Groq transport, token estimator, process-wide token pacer, per-request budget ledger, JSON-schema retries, `FakeLLM` for tests |
-| `app/schemas.py` | Pydantic models for every LLM output (`extra="forbid"`) and the API |
-| `app/guardrails.py` | Input screens, plan validation, dependency order, plan merge/fold, required flags |
-| `app/grounding.py` | Record-vs-proposal grounding, completeness re-check, final gate |
-| `app/tools.py` | The two tools the planner may use (`write_section`, `build_table`) and the content rules |
-| `app/agent/planner.py` | Analyze call, plan validation, one re-plan |
-| `app/agent/executor.py` | Runs tasks in dependency order; a dependent section receives its prerequisites' validated content |
-| `app/agent/review.py` | Chunked review, repair (max 3 sections), re-grounding and verification |
+| `app/llm.py` | Groq transport with strict structured outputs, token estimator, process-wide token pacer (Groq's rate-limit headers first), per-request budget ledger (incl. waiting time and cached tokens), one retry with code-check feedback, `FakeLLM` for tests |
+| `app/schemas.py` | Pydantic models for the analysis, draft and revision, and the API |
+| `app/guardrails.py` | Input screens |
+| `app/agent/prompting.py` | The one style guide (9 rules) and worked example every call shares, and the shared message prefix |
+| `app/agent/planner.py` | Analyze call; outline checks sent back as one retry; ids and required flags set by code |
+| `app/agent/drafter.py` | Writes every section in one call (two halves only if it can't fit) |
+| `app/agent/review.py` | One review-and-revise call; merges the sections it changed |
+| `app/grounding.py` | Formatting cleanups, advisory notes, the hard "no invented facts" rule, completeness |
 | `app/agent/pipeline.py` | The only place that decides success / partial / failed |
 | `app/docx_builder.py` | Builds the Word file, saves atomically, reopens it to verify |
 | `static/` | Chat UI (plain HTML/CSS/JS, no build step) |
 
-**Who decides what:** the LLM proposes (the plan, section text, review findings). Code decides
-(whether the plan is valid, which facts survive, whether the document may be delivered, and the final
-status). Every LLM output is parsed into a strict Pydantic model; anything that doesn't fit is retried
-with the validation error as feedback, at most twice.
+**Who decides what:** the LLM writes and corrects the content (it sees the whole document, so it can
+avoid repeating or contradicting itself). Code checks it, hands its findings to the model as notes,
+enforces the hard rule, and decides the status. Every LLM output is parsed into a Pydantic model; a
+schema error or an outline/draft problem is sent back for one retry.
 
 ---
 
 ## Guardrails (the headline improvement)
 
-Four layers, each enforced in code:
+Guardrails are split into a few **hard** rules that code enforces and **advisory** notes that guide the
+model's own review. Earlier versions made many word-overlap checks hard; their false positives (a stated
+date treated as an error, a correct item removed) triggered extra calls and failed runs.
 
 1. **Input checks, before any LLM call (0 tokens):** a length limit, plus keyword screens for prompt
    injection ("ignore previous instructions…") and clearly unsafe requests. The request is passed to the
    model only inside `<request>` tags, as data.
-2. **Plan validation, before any section is written:**
-   - task count limits; known tools only;
-   - unique IDs; dependencies that exist and don't form a cycle;
-   - every requested item covered. The automatic Assumptions section counts as coverage only when
-     assumptions exist.
+2. **Outline checks (analyze call):** section count limits, known requested-item ids, every requested
+   item covered. Problems are sent back for **one** retry; if an item is still uncovered, code adds a
+   section for it. **Required** is set by code: a section is required if and only if it covers a
+   requested item. A planned "Assumptions" section is folded into the automatic one.
+3. **Hard rule: no invented facts.** In content **without a label**, every name, number, amount, date
+   and time must be in the request (any format: "8am-12pm" = "8am to 12 pm", "two" = "2") or be a date
+   code derived from it. Code never deletes and never fails the run for this:
+   - in a bullet, row or paragraph, the unstated value is marked **"(to be confirmed)"** in the text (a
+     bullet or row is also labelled Proposed in the data);
+   - an unstated owner or due date, or a value containing an unstated fact, becomes **"To be confirmed"**
+     (shown as "TBC" in the table and asked under Open Questions).
 
-   An invalid plan gets **one** re-plan with the exact errors. If the re-plan is still over the task
-   limit, code merges neighbouring same-tool tasks that don't depend on each other, keeping every covered
-   item. A planned "Assumptions" task is folded into the automatic section, so it is never duplicated.
-   **Required** is set by code: a task is required if and only if it covers a requested item.
-3. **Grounding, after writing:**
-   - Every item is a **record** (a fact from the request) or a **proposal** (the agent's suggestion).
-   - A record must quote the request: as one run, or with words left out but the rest in the same order
-     within one clause of a request sentence, with the same negations ("not", "no"). Each fact field
-     (owner, due, value) is checked on its own; an unsupported one becomes **"To be confirmed"**, and an
-     unsupported record is removed. A record's owner must be named in the request sentence the record
-     comes from; otherwise it shows as "Name (Proposed)". Owners are names only ("Project lead: Anita
-     Rao" → "Anita Rao"); a field that doesn't apply (owner or due on a budget figure or a risk) is left
-     empty unless the request states it. In record
-     documents such as minutes, decisions, actions, attendees, figures, discussion points and risks are
-     always treated as records (unless the user asked for suggestions or recommendations).
-   - Unknown assumption IDs are stripped. A bullet that only repeats its section heading is dropped.
-     A suggested risk is always labelled **Potential** (type "risk", or an untyped point in a "Risks"
-     section); its mitigation keeps "Proposed".
-   - **Paragraphs are grounded too:** a sentence is unsupported when fewer than
-     `PARAGRAPH_SUPPORT_THRESHOLD` (default 0.5) of its content words appear in the request (number words,
-     plurals and word forms allowed; sentences with fewer than 3 unsupported words are never flagged).
-     A section with unsupported sentences is sent to repair; whatever is still unsupported is removed,
-     listed in the warnings and listed under "Removed" in the Assumptions section.
-   - **Request-facts checklist:** names, numbers, dates and amounts in the request must appear in the
-     document. A missing one sends the section that shares most words with it to repair; if it is still
-     missing, the request sentence is shown verbatim under "Key details from the request".
-   - **No text about the document:** a sentence such as "This proposal outlines…", "Define the…" or "as
-     requested", or one whose own words mostly copy the task's purpose, is sent to repair and removed if
-     it survives (with a warning). A short intro to the items below is allowed.
-   - **Stated goals are records:** a suggestion that only restates a request sentence (at most one new
-     word) becomes a record quoting that sentence; one that restates it but adds claims is sent to repair.
-   - **Derived end date:** when the request gives exactly one start date and one duration (e.g. 5 January
-     2027 + 8 weeks), code computes the end date (2 March 2027) and gives it to the writer, reviewer and
-     repair. A date after it is sent to repair; if it remains, the run is partial with a warning.
-   - **Repairs:** at most 3 sections per run (`MAX_REPAIR_SECTIONS`). Sections the reviewer flagged come
-     first, then sections with code findings only. A code-only repair never fails the run: if it fails or
-     makes things worse, the original is kept and code applies the fallbacks above.
-   - **Contradictory dates:** the planner extracts dated phases; code checks that no phase ends before it
-     starts or starts before a phase it depends on ends (only dates that are in the request count). A
-     conflict is shown at the top of the document, given to the writer and reviewer, and makes the run
-     partial.
-   - A completeness re-check marks a requested section with no source facts as "to be confirmed"
-     (partial) and fails a required section with nothing supported. When the request names no specific
-     items (so no section is required), the run succeeds if at least one section keeps content.
-   - After review, a record repeated in several sections (e.g. a decision under both "Meeting Details"
-     and "Decisions") is kept only where items of its type make up the largest share. Ties keep both
-     copies, proposals are never removed, and a section is never emptied this way.
-4. **Final gate, before rendering:** every requested item is covered, **every proposal carries a visible
-   label** (Proposed, Recommended, Potential or Illustrative; an assumption ID alone is not enough), and
-   no required section contains placeholder text. Any failure means no document. Just before the gate, a
-   suggestion still unlabelled after repair is labelled "Proposed" with a warning; the gate stays as the
-   backstop.
-5. **Truthful Assumptions section:** built from the document's content: the planner's assumptions, how
-   many labelled suggestions each section adds, which fields are "To be confirmed", and every removed
-   sentence. "No assumptions or suggestions were added" appears only when that is true. Item text is shown
-   with a capital first letter and without a repeat of its label ("Potential: Potential budget overruns"
-   → "Potential: Budget overruns").
+   Labelled content (Proposed, Recommended, Potential, Illustrative) is a suggestion and is left alone.
+   Step numbers ("Phase 2"), roles ("Project Lead") and short acronyms ("QA") are not treated as facts.
+   A date the request states is never an error.
+4. **Advisory notes for the review call** (hints; nothing is removed because of them): weakly supported
+   sentences in record documents (word overlap below `PARAGRAPH_SUPPORT_THRESHOLD`; a plan or proposal
+   is expected to add approach content), sentences about the document ("This
+   proposal outlines…"),
+   dates after an end date derived from the request, placeholder text, request
+   facts the draft never mentions, and anything the hard rule would change. Each note is written to the
+   app log. (Repetition is left to the review's own checklist: a word-match note can't tell a summary
+   from repetition.)
+5. **Self-check: one review-and-revise call.** The model checks that every unlabelled record is stated in
+   the request, nothing is said twice, no instruction is repeated as a suggestion, content sits under the
+   right heading and labels are right; it never empties a requested section. It returns only the sections
+   it changed; code merges them, keeping the draft of any section returned empty (with a warning). No
+   repair loop and no second review. If the call fails, the draft is kept and the run is partial.
+6. **Completeness and safety nets:** a required section still empty after review fails the run (a
+   requested item is missing), unless the request gave no facts for it (then a "to be confirmed" note and
+   partial). Request facts still missing are reported in the API warnings (and the result card).
+   Contradictory dated phases in the request make the run partial and appear under Open Questions.
+7. **A document that reads like a professional's:** the standard structure for its type (minutes: meeting
+   details, discussion, decisions, action table; proposal: summary, objectives, timeline table, budget,
+   risk/mitigation table, next steps). Labels stay in the data for the checks but are never printed:
+   suggestions read as suggestions through wording: a table or list of suggested rows opens with a
+   line such as "We propose the following split of the budget:" (if the model leaves it out and the rows
+   state new figures, code adds "Proposed budget, for approval:"; user-chosen headings are never renamed).
+   Assumptions are plain sentences; what the user must supply is one short **Open Questions** list at the
+   end. Both are built by code before the review, so the review sees the whole document as the reader will
+   and removes repeats (code never re-adds them); questions for fields still "To be confirmed" are added
+   after it. A suggested row in a section presented as a proposal carries no "(to be confirmed)". No legend, audit counts, "key details" block or footer (`DOCUMENT_FOOTER`, off by default): those
+   findings are in the API warnings. Formatting cleanups: a label written into the text moves to the label
+   field, an owner loses a role prefix, "TBC"/"N/A" are normalised, bullets that only repeat the heading
+   are dropped, and item text starts with a capital letter.
+
+**The run fails only when:** the input is rejected, it is not a document request, the provider or the
+daily quota fails, or a requested item is still missing after review. Everything else is success, or
+partial with warnings.
 
 **Budget guardrails:**
-- a per-request token ceiling and deadline;
-- a per-call cap: an oversized call is never sent, and a provider "too large" error is never resent;
-- a process-wide pacer that books tokens ahead so the per-minute limit isn't hit;
+- a per-request token ceiling and deadline (maximums, not expected usage);
+- a per-call cap on the worst case (prompt + full completion cap): an oversized call is never sent, and a
+  provider "too large" error is never resent;
+- a process-wide pacer that waits only for the shortfall reported by Groq's rate-limit headers (Groq
+  refills its per-minute bucket continuously); without fresh headers, a sliding window that books expected
+  usage and settles to real usage is the fallback; a 429 still waits for retry-after; cached prompt tokens
+  don't count;
+- strict structured outputs (`json_schema`, `strict: true`) for all three calls: Groq constrains the reply
+  to the schema, so a reply can't be a bare list or the wrong shape; Pydantic still validates it (one
+  retry);
 - `retry-after` honoured on 429, at most 3 waits. A **daily** limit (Groq's "per day" 429) stops the request at
   once with HTTP 429 and "Today's free usage limit ... please try again in about N minutes".
-
-**Self-check:** a review call looks for unsupported facts, missing requested items, unlabelled
-proposals, contradictions between sections, content under the wrong heading and substantial duplication.
-Material issues are repaired (at most 3 sections), re-grounded and re-reviewed. An unresolved issue
-fails a required section, or drops an optional one (partial).
 
 ---
 
@@ -229,15 +219,20 @@ fails a required section, or drops an optional one (partial).
 
 | Setting | Value | Why |
 |---|---|---|
-| `REQUEST_TOKEN_CEILING` | 40,000 | Hard maximum per request, not expected usage (measured runs: about 9–24K) |
-| `REQUEST_DEADLINE_S` | 480 | The free tier allows about two section calls per minute |
-| `PER_CALL_TOKEN_CAP` | 6,500 | Stays under Groq's 8K tokens per minute |
-| `PACER_WINDOW_TOKENS` / `_S` | 7,500 / 60 | Margin under the 8K TPM limit |
-| `MAX_PLAN_TASKS` | 6 | A 6-section plan plus review and a repair fits the deadline |
+| `PACER_WINDOW_TOKENS` / `_S` | 8,000 / 60 | The account's real TPM limit (free tier, gpt-oss models) |
+| `COMPLETION_RESERVE_SHARE` | 0.5 | The pacer books the prompt + half the completion cap, then settles to real usage (cached prompt tokens excluded) |
+| `ESTIMATE_CHARS_PER_TOKEN` / `ESTIMATE_MARGIN` | 4 / 0.1 | Prompt estimate; about 8% above the real count on the analyze call |
+| `REQUEST_TOKEN_CEILING` | 30,000 | Hard maximum per request, not expected usage (target: about 15K) |
+| `REQUEST_DEADLINE_S` | 240 | Hard maximum; the target is under 120 s |
+| `PER_CALL_TOKEN_CAP` | 7,500 | Worst case of one call (prompt + full completion cap); under Groq's 8K tokens per minute |
+| `COMPLETION_TOKENS_ANALYZE` / `_DRAFT` / `_REVISE` | 2,500 / 4,000 / 3,000 | Draft and revise shrink to the room their prompt leaves |
+| `MAX_SECTIONS` | 6 | Outline size limit (`MIN_SECTIONS` 2) |
+| `LLM_SCHEMA_RETRIES` | 1 | At most one retry per call: 3 calls, 5 with retries |
+| `ANALYZE_TEMPERATURE` / `ANALYZE_SEED` | 0.2 / 7 | The request is read the same way every run |
 | `LLM_CALL_TIMEOUT_S` | 30 | Real calls take about 5–15 s |
 
-The limits were set from an offline simulation of the real pacer after a live 8-section run failed at
-the old 300 s deadline (see DECISIONS.md, "Fix: budget limits sized for the Groq free tier").
+The analyze call fits any allowed request (about 10,300 characters by the estimator, above the 6,000
+limit). On the free tier, under 120 s means at most about 15K tokens per run.
 
 ---
 
@@ -245,33 +240,28 @@ the old 300 s deadline (see DECISIONS.md, "Fix: budget limits sized for the Groq
 
 ### Offline code checks (pytest + FakeLLM)
 
-**189 tests, all passing in about 2 s, no warnings, no API key.** FakeLLM replaces only the network
-call, so the real retry, pacing, budget, planning, grounding, review, gate, rendering and API code all
+**231 tests, all passing in about 2–3 s, no warnings, no API key.** FakeLLM replaces only the network
+call, so the real retry, pacing, budget, planning, drafting, review, checks, rendering and API code all
 runs. Tests use code defaults (`.env` is ignored), so results don't depend on the machine.
 
-| Plan test group | Files |
+| Test group | Files |
 |---|---|
-| 1. Empty / too long / injection → 0 LLM calls; off-topic → 1 call, no document | `test_api.py`, `test_pipeline.py`, `test_guardrails.py` |
-| 2. Invalid plan → one re-plan → failed; required set from covers | `test_guardrails.py`, `test_pipeline.py`, `test_plan_limits.py` |
-| 3. Required task failed or skipped → 502, no link; optional → partial; prerequisites in prompt | `test_pipeline.py` |
-| 4. Bad JSON retried and counted; truncation; 413 not resent | `test_llm.py` |
-| 5. Pacer waits; deadline and ceiling stop calls; over-cap not sent | `test_llm.py` |
-| 6. Grounding: "To be confirmed", removal, proposals, labels, unknown assumptions; times, dates and figures in other formats | `test_grounding.py`, `test_facts.py` |
-| 7. Completeness: note + partial, failure cases | `test_completeness.py` |
-| 8. Review: chunking within cap, oversized section, repair + verify, unresolved, incomplete | `test_pipeline.py` |
-| 9. Gate / render failure → no link; docx reopens correctly; unused table columns hidden; path traversal rejected | `test_pipeline.py`, `test_docx.py`, `test_api.py` |
-| Duplicates: a record repeated across sections stays where its type belongs; ties and proposals kept | `test_duplicates.py` |
-| Dec 2026 regressions: missing request facts, unsupported paragraph sentences, truthful Assumptions, heading-echo bullets, repeated values, risk labels, invented points in minutes, contradictory dates | `test_regressions_dec2026.py` |
-| Code findings: repair on their own (reviewer-flagged first, never failing the run), auto "Proposed" label, stated goals as records, derived end date, text about the document, empty paragraphs, item types, optional temperature, date parsing | `test_code_findings.py` |
-| 120b live regressions: no requested items, quotes with words left out, owners not assigned by the request, role prefixes, fields that don't apply, repeated label words, capital first letter | `test_regressions_120b.py` |
+| Empty / too long / injection → 0 LLM calls; off-topic → 1 call, no document | `test_api.py`, `test_pipeline.py`, `test_guardrails.py` |
+| Outline: problems sent back once, leftovers get a section, required from covers, Assumptions folded, temperature and seed | `test_planner.py` |
+| Three calls; shared prompt prefix; whole-outline draft; revise gets the draft and notes and replaces only changed sections; failed review → partial; draft failure → 502 | `test_pipeline.py` |
+| Bad JSON and code-check problems retried once; truncation; 413 not resent; sampling options; schema placed last | `test_llm.py` |
+| Pacing: Groq header-based waits (shortfall at the refill rate, stale-header fallback to the sliding window), realistic estimate, half-cap booking, worst-case cap, waiting time and cached tokens reported; strict schemas follow Groq's rules; a reply Groq's strict check rejects is judged by our own schema (used if it passes); per-call reasoning effort (analyze low, draft and review medium) and reasoning tokens logged; rejected replies and provider error bodies logged; error replies' headers paced on, a need above the bucket waits for Groq's reset | `test_llm.py` |
+| Size limits: every call fits the per-call cap; a large draft is written in two halves; revise shrinks or skips | `test_plan_limits.py` |
+| Hard rule: label or mark "to be confirmed", never delete; formats tolerated; step numbers, roles and stated dates are not errors; formatting cleanups | `test_grounding.py`, `test_facts.py` |
+| Advisory notes: document-about sentences, weak support (records only), late dates (stated dates excluded); no repetition, restatement or unlabelled-item note | `test_code_findings.py`, `test_duplicates.py` |
+| Completeness: note + partial, missing requested item fails | `test_completeness.py` |
+| Document style: no label words, legend, audit text or footer; plain Assumptions (reviewed and fact-checked like sections); an intro line ending in a colon sits right before its table; one Open Questions list (conflicts, questions for the user, TBC fields); render failure → no link; path traversal rejected | `test_pipeline.py`, `test_docx.py`, `test_api.py` |
+| Live regressions (Dec 2026, 120b): missing request facts, invented claims, truthful Assumptions, heading echoes, contradictory dates, no requested items, owners, labels | `test_regressions_dec2026.py`, `test_regressions_120b.py` |
+| Live regressions (phase 5): repeats removed by the review stay removed, proposal rows without "(to be confirmed)", suggested roles, analyze ids fed back with the valid list | `test_regressions_phase5.py` |
 
-Regression tests replay each live failure found during development: the 8-section deadline skip, the
-7-task re-plan, the required extra "Conclusion", the duplicated Assumptions section, and the day plan
-that failed because "8am-12pm" didn't match "8am to 12 pm".
-
-**What these tests do not prove:** the model's writing quality (consistency, relevant assumption
-references, sensible roles, length). That is prompt behaviour and can only be judged on live output,
-below.
+**What these tests do not prove:** the model's writing quality (no repetition across sections, sensible
+suggestions, whether it acts on the code notes, length) and the real speed. Those can only be judged on
+live output, below.
 
 ### Live demos (real Groq API, measured)
 
@@ -336,28 +326,25 @@ part of `samples/`.
 
 - **No conversation memory and no RAG.** Each request stands alone (deliberately deferred to keep the
   token budget predictable).
-- **Request length:** the API accepts 6,000 characters, but the planning call fits only about
-  **2,453 characters** within the 6,500-token per-call cap (measured with the estimator). Longer
-  requests fail clearly (502, "context too large") rather than being trimmed.
-- **Speed on the free tier:** about two section calls per minute, so 2–6 minutes per document.
+- **Request length:** the API accepts 6,000 characters; every call fits that within the per-call cap
+  (by the estimator). A long request makes the draft split into two calls and leaves the review less room.
+- **Speed on the free tier:** 3 calls in about 15K tokens; with an 8K-per-minute limit, a run can still
+  wait up to about a minute. The result card shows the waiting time.
 - **Daily quota on the free tier:** 200K tokens per day for `gpt-oss-120b`, about 8–20 documents (measured
   runs use about 9–24K tokens; failed runs count too). When it runs out, the agent stops at once and says
   the free daily limit is used up and when to try again. `GROQ_MODEL=openai/gpt-oss-20b` is a drop-in
   fallback with its own quota. The attempts table was measured on 120b; the UI screenshot run is on 20b.
 - **Grounding understands formats, not synonyms:** "8am-12pm" matches "8am to 12 pm" and "31 March"
   matches "March 31", but "end of March" or a reworded name becomes "To be confirmed".
-- **Paragraph grounding is a word-overlap check, not understanding.** An invented claim that reuses the
-  request's words can pass, and a useful sentence about the plan can be removed (it is then listed in the
-  document). Suggestions belong in labelled items, which are not affected.
+- **The hard rule checks names, numbers and dates, not meaning.** An invented claim with no new name,
+  number or date (e.g. "staff waste hours checking shelves") is only a note to the reviewer; if the model
+  keeps it, it stays. Name detection uses capitalisation, so an unusual role name may be labelled Proposed.
 - **Contradiction checks cover dated phases only**, plus dates after an end derived from one start date
-  and one duration. Other conflicts in a request rely on the review. Code findings can add up to 3 repair
-  calls per run, which costs time and quota.
+  and one duration. Other conflicts rely on the review call.
 - **Keyword input screens** catch obvious injection and unsafe requests only. They are not a classifier.
-- **Merging over-long plans is by position**, not meaning; it never merges dependent tasks or mixes
-  tools.
-- **Prompt-dependent quality (checked live only):** consistency between sections, relevance of assumption
-  citations, length targets such as "one page", and occasional echoed request lines (automatic removal
-  was rejected because it could delete legitimate constraints).
+- **Prompt-dependent quality (checked live only):** consistency between sections, length targets such as
+  "one page", and occasional echoed request lines (automatic removal was rejected because it could delete
+  legitimate constraints).
 - Single process: the pacer is per process; no authentication; generated files in `outputs/` are not
   cleaned up.
 - The UI answers greetings, goodbyes and short questions about Lavender itself (what it can do, how to use
@@ -366,9 +353,9 @@ part of `samples/`.
 ## Project layout
 
 ```
-app/                FastAPI app, settings, LLM wrapper, guardrails, grounding, tools, agent/, docx builder
+app/                FastAPI app, settings, LLM wrapper, guardrails, grounding, agent/, docx builder
 static/             Chat UI (Lavender)
-tests/              189 offline tests (pytest + FakeLLM)
+tests/              231 offline tests (pytest + FakeLLM)
 samples/            Demo requests, and per attempt the JSON response and Word file
 docs/DECISIONS.md   Decisions, rejected alternatives, design Q&A
 .env.example        Every setting, with comments

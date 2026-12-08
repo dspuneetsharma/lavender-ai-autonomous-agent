@@ -51,12 +51,3 @@ def test_invented_figure_and_surname_are_not_supported() -> None:
 def test_a_plain_count_is_not_read_as_a_time() -> None:
     # "3 phases" is a count; only a bare hour after "from", "at", "by"... or starting a range can be a time.
     assert not FactSource.from_text(PROJECT_REQUEST).supports_value("3 pm")
-
-
-def test_quotes_must_be_one_run_of_the_request() -> None:
-    source = FactSource.from_text(PROJECT_REQUEST)
-
-    assert source.supports_quote("Priya owns the data-migration")
-    assert source.supports_quote("due 31 March")
-    assert source.supports_quote("Budget is 40k")
-    assert not source.supports_quote("Priya owns the budget")  # every word is in the request, but not together

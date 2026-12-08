@@ -14,3 +14,7 @@ class FakeClock:
     def sleep(self, seconds: float) -> None:
         self.sleeps.append(seconds)
         self.now_s += seconds
+
+    def advance(self, seconds: float) -> None:
+        """Let time pass without it counting as a wait (e.g. a provider call running)."""
+        self.now_s += seconds

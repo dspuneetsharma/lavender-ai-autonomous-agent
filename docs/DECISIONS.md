@@ -776,3 +776,663 @@ run of the request. T1 showed owners "Project lead: Anita Rao", "Potential: Pote
   unassigned owners show as Proposed, so the reader sees it is a suggestion); fixing owners in the
   prompt only (the model's format varies by run, so code normalises it).
 - **Tests:** 178 → 189 (11 in `tests/test_regressions_120b.py`).
+
+## Redesign, phase 1: realistic pacing and visible waiting time (8 Dec 2026)
+
+Runs spent most of their time waiting. The pacer booked the estimated prompt (characters / 3, +20%,
+about 1.6x the real count) plus the full completion cap, so T1's analyze call booked 6,100 of the
+7,500-token window for about 3,300 real tokens, and a run made about one call per minute.
+
+**Changes:**
+- Estimate: characters / 4 + 10% (T1 analyze: 2,481 estimated vs about 2,300 real).
+- The pacer books the prompt plus half the completion cap (`COMPLETION_RESERVE_SHARE`), then settles to
+  the provider's real usage, as before. T1 analyze now books 3,731 of 8,000.
+- The per-call cap and token ceiling still use the worst case (full completion cap), so no call larger
+  than the cap is ever sent.
+- Window = the real TPM, 8,000 (Groq docs list 8K TPM for gpt-oss-120b and 20b).
+- Prompt caching: Groq caches exact prompt prefixes automatically for gpt-oss models, and cached tokens
+  don't count toward rate limits. The client reads `cached_tokens`, settles the pacer without them, and
+  logs Groq's per-minute token headers.
+- Usage report: `wait_s` (time waiting for the rate limit: pacing plus 429 retry-after) and
+  `cached_tokens`, also shown in the UI.
+
+- **Rejected:** pacing on Groq's `x-ratelimit-remaining-tokens` header for now. The headers are logged;
+  one live run will show whether Groq counts `max_completion_tokens` against TPM before we rely on them.
+- **Tests:** 189 → 195 (6 new in `test_llm.py`: estimate, half-cap booking, worst-case cap, wait time,
+  cached tokens, header parsing). One test double (`_RecordingCompletions`) now mimics the SDK's
+  raw-response call; no assertion changed.
+- **Offline vs live:** tests prove the arithmetic and accounting. Only a live run shows the real speed-up
+  and whether a 429 appears when usage beats the booking (it is then retried after Groq's wait time).
+
+> **Q: Why not book the full completion cap to be safe?**
+> A: The cap is a ceiling, not the usual size. Booking it made every run wait for tokens it never used.
+> Settling to real usage keeps the window accurate, and a rare 429 is handled by retry-after.
+## Redesign, phases 2–4: three calls, hard vs advisory checks, one style guide (8 Dec 2026)
+
+Before: analyze, one call per section, a chunked review, up to 3 repair calls and a verification review,
+often 8–12 calls and 3–6 minutes. Code rules also deleted text, which hid real problems and sometimes
+removed good content.
+
+### Phase 2: three LLM calls
+
+**Flow:** screen (code) → **analyze** (outline + schedule) → **draft** (every section in one reply) →
+code checks → **review and revise** (one call; returns only the changed sections and a change list) →
+formatting cleanups, hard fact rule, completeness, key details (code) → render.
+
+- Analyze runs at temperature 0.2 with a fixed seed so the outline is stable. Code checks the outline
+  (section count, every requested item covered) and sends problems back once; an item still uncovered
+  gets its own section. `required` is set in code from `covers`.
+- Draft is split into two calls only if one reply would not fit the per-call cap.
+- Revise always runs once. It gets the draft and the code notes, and checks what code cannot: every
+  record is stated in the request, no duplication, no request text restated as a suggestion, content
+  under the right heading, correct labels. Code merges the changed sections back in.
+- The run fails only for: not a document request, input rejected, a provider/quota error, or a requested
+  item still missing after review. A review that cannot run keeps the draft and makes the run partial.
+- **Removed:** `app/agent/executor.py` and `app/tools.py` (per-section tools), dependency ordering, the
+  re-plan and merge-to-limit code, chunked review, the repair loop and verification review, and the
+  "gate" before rendering.
+
+> **Interview notes (phase 2)**
+> **Q: Why one draft call instead of one per section?** Each section call resent the request and
+> instructions and waited for the rate limit; one call sees the whole outline, so sections don't repeat
+> each other, and a run fits in about 15K tokens.
+> **Q: Why return only changed sections from review?** It roughly halves the review's output tokens on a
+> good draft, and an empty change list is a clear signal the draft was fine.
+
+### Phase 3: hard checks vs advisory notes
+
+- **Hard (enforced in code):** schema validation with one retry; input screening; every requested item
+  covered; a name, number, amount or date found in neither the request nor a code-derived fact (e.g. an end
+  date from a start date and a duration), on unlabelled content, is **labelled "Proposed" or marked "to be
+  confirmed"**, never deleted and never a failure. A date the request states is never an error.
+- **Advisory (notes sent to the review call, never delete content or fail the run):** weak word overlap
+  with the request, sentences about the document itself, labelled items that restate the request,
+  unlabelled suggestions, late dates, duplicates across sections, placeholders, request facts missing
+  from the draft.
+- **Removed:** `source_quote` and its quote matching (replaced by the name/number/date rule; your choice),
+  automatic sentence removal, automatic duplicate removal, the auto "Proposed" label on unlabelled
+  suggestions, the forced "Potential" label on risks, the owner "(Proposed)" rule, and the "not
+  applicable" field rule (now a formatting cleanup).
+- **Still respected:** your earlier rejection of auto-removing text that repeats the request. It is only
+  a note to the reviewer.
+
+> **Interview notes (phase 3)**
+> **Q: Why not delete invented content?** Deleting hid the problem from the reader and sometimes removed
+> good sentences. Labelling keeps the content and tells the reader exactly what to confirm.
+> **Q: Isn't advisory weaker?** For facts that matter (names, numbers, dates) the rule is still hard.
+> Meaning-level problems go to the model, which can judge meaning; code word-overlap could not.
+
+### Phase 4: one style guide, one example, slimmer schema
+
+- One system prompt: 9 style rules plus one compact worked example (an office move). Every call starts
+  with the same system prompt and request, so Groq can cache that prefix; step instructions and the JSON
+  schema come last.
+- Item schema: `kind`/`type` and `assumption_id` removed; owner/due/value only on table rows; labels only
+  in the `label` field (a label typed into the text is moved there; an unknown label becomes "Proposed").
+- Draft and revision models ignore extra fields instead of retrying the call.
+
+> **Interview notes (phase 4)**
+> **Q: Why a worked example instead of more rules?** Ten rules plus one example showed the model the
+> format and labels at once; the earlier 30+ rules contradicted each other and cost tokens on every call.
+
+### Tests: 195 → 164 cases (offline, FakeLLM)
+
+- **New:** `test_planner.py` (8: outline retry, leftover sections, required from covers, Assumptions
+  folding, temperature and seed); `test_llm.py` +3 (check feedback, sampling, schema last).
+- **Rewritten to the new design:** `test_pipeline.py` (three calls, shared prefix, whole-outline draft,
+  revise merges only changed sections, failed review → partial), `test_grounding.py` (label or mark, never
+  delete), `test_code_findings.py` and `test_duplicates.py` (now notes, nothing removed),
+  `test_plan_limits.py` (every call fits; draft split; revise shrinks or skips), `test_completeness.py`,
+  and both live-regression files (same failures, now checked as "noted to the reviser, then labelled or
+  shown", not "removed").
+- **Retired with the code they tested:** plan validation, dependency cycles and merge-to-limit
+  (`test_guardrails.py`, `test_plan_limits.py`), chunked review, repair and verification
+  (`test_pipeline.py`), quote matching (`test_facts.py`, `test_regressions_120b.py`), the gate and
+  `assumption_id` (`test_grounding.py`), forced risk labels and sentence/duplicate removal. Each live
+  failure they replayed still has a test in the new form.
+- **Offline vs live:** offline tests prove the flow, call count, token arithmetic, merging and the hard
+  rule. Only live runs show the speed, whether caching applies, and whether the model fixes what the
+  notes point out.
+
+## Redesign, phase 4b: the .docx reads like a professional's document (8 Dec 2026)
+
+The document still carried agent and audit text: a label legend, "Proposed:" / "Potential:" before
+bullets, a "Basis" table column, "Added beyond the request" counts, a "Not stated in the request" list, a
+"Key details from the request" block, and a "Generated by…" footer. A reader would not write any of that.
+
+**Changes:**
+- **Renderer:** none of the above is printed. Labels stay in the data for the code checks. A table cell
+  whose field doesn't apply is empty; a field still to be confirmed shows "TBC". Assumptions are plain
+  sentences, and their section appears only when there are any. One **Open Questions** list at the end
+  collects date conflicts in the request ("... Please confirm the dates."), the analysis's questions for
+  the user (`missing_info.detail`, now asked as a question), and TBC fields ("Who will own “X”?"). If the
+  model wrote its own Open Questions section, code adds to it instead of making a second one.
+- **Footer:** `DOCUMENT_FOOTER` setting, off by default.
+- **Findings move to the API warnings and result card:** request facts the document never mentions
+  ("'Anita Rao' from the request is not in the document.") and every hard-rule fix.
+- **Hard rule, made visible without labels:** an unstated name/number/date in an unlabelled bullet or row
+  is now also marked "(to be confirmed)" in the text, as paragraphs already were, because the "Proposed"
+  label is no longer printed. A value field is checked only for unstated facts, so a descriptive value
+  (a mitigation) is kept.
+- **Prompts:** the style guide (10 rules) says labels aren't printed, so suggestions must read as
+  suggestions ("We recommend…", "Proposed Timeline"); risks go in a Risk / Mitigation table; don't write
+  open questions. The worked example shows this. The analyze step lists the standard structure per type
+  (minutes, proposal, plan) and asks for "Proposed …" headings over suggested content.
+- **Wording fixes:** the derived end date now reads "Schedule nothing after {end} unless the request
+  itself states a later date." (matches the late-date note). The revise step says a short introductory or
+  linking sentence with no new facts is fine even if a note flags it; notes must not make writing stiff.
+
+- **Cost:** the system prompt grew from 2,310 to 3,104 characters (about +220 tokens per call). Estimated
+  prompts for T1: analyze about 2,600, draft about 2,200, revise about 2,800 tokens.
+- **Tests: 164 → 167.** Changed: the docx test now asserts no label words, no Basis column, no legend or
+  footer, plain assumptions and Open Questions (+2 new: a drafted Open Questions section is reused; no
+  empty Assumptions/Open Questions sections). In the regression files, the "Key details", "Assumptions
+  lists what was added", "nothing added says so" and "labels render before each suggestion" tests became:
+  missing facts are a warning, no audit text in the document, the footer is a setting, TBC fields become
+  Open Questions, suggestions render without label words. Hard-rule tests now expect the inline mark (+1:
+  a descriptive value is kept). Conflicts are asserted under Open Questions instead of at the top.
+- **Offline vs live:** tests prove what the renderer prints and what code moves to warnings. Only live
+  runs show whether the model words suggestions naturally and follows the standard structure.
+
+> **Interview notes (phase 4b)**
+> **Q: If labels aren't printed, how does a reader tell a suggestion from a fact?** The same way as in any
+> professional document: by headings ("Proposed Timeline") and wording ("We recommend…"). Where code
+> found an unstated fact, it is marked "(to be confirmed)" in the text, so honesty no longer depends on a
+> label the reader would never see.
+> **Q: Why move the audit text to warnings?** The document is the user's deliverable; how it was checked is
+> for the user, in the result card, not for the reader of the document.
+
+## Live T1 (8 Dec 2026): draft reply was not an object; strict structured outputs and header pacing
+
+**What happened:** the first live run of the redesign (T1, gpt-oss-120b) failed at the draft step. Both
+attempts returned valid JSON that was not an object ("root: Input should be an object"), most likely the
+sections list without its `{"sections": ...}` wrapper. JSON mode only checks syntax. 3 calls, 7,285 tokens,
+62 s, of which 56 s was waiting. The run stopped there, as agreed.
+
+**What the run showed:**
+- Groq's headers matched real usage (after analyze: 5,503 of 8,000 left), so `max_completion_tokens` is
+  not charged up front.
+- Groq refills its per-minute bucket continuously (about 133 tokens/s): the header said 3,504 available,
+  enough for the retry after about 5 s, but the sliding window waited 56 s for a whole minute to pass.
+- 0 cached tokens: prompt caching did not apply (not pursued; still reported).
+
+**Changes:**
+- **Strict structured outputs** for analyze, draft and revise: `response_format` `{"type": "json_schema",
+  "json_schema": {"name", "strict": true, "schema"}}` (Groq lists gpt-oss-120b and 20b for strict mode).
+  `strict_json_schema()` derives the wire schema from the Pydantic models: every property required,
+  optional fields nullable, `additionalProperties: false`, only the keywords Groq documents (`pattern`,
+  `minLength`, defaults are dropped and still enforced by Pydantic). The Pydantic models are unchanged, so
+  code that builds them keeps its defaults.
+- **Schema text removed from the prompt** (constrained decoding enforces it). The estimate still counts
+  the schema, since the provider most likely gives it to the model as prompt tokens; the next live run
+  shows the real number.
+- **One retry kept** (Groq may still return an error such as `json_validate_failed`).
+- **Rejected replies are logged** with their first 300 characters, so a failure shows its cause.
+- **Pacing on Groq's headers:** `x-ratelimit-remaining-tokens` and `x-ratelimit-reset-tokens` give the
+  bucket and its refill rate; the wait is the shortfall at that rate (+0.25 s), counting tokens booked
+  since the headers were read. Headers older than the window, or missing, fall back to the sliding window.
+  A 429 still waits for retry-after.
+- **Rejected:** unwrapping a bare list or a quoted string in code (your decision: fix it at the source).
+
+- **Tests: 167 → 185.** Changed: the "schema goes last" test became "schema sent as a strict response
+  format, not prompt text"; the half-cap booking test now counts the schema in the prompt estimate.
+  New: strict schemas follow Groq's rules (3 models); strict-shaped replies with every field and nulls
+  validate; the transport sends `json_schema` with `strict: true`; a rejected reply is logged (first 300
+  characters); reset times in every Groq format (7 cases); header pacing: T1's numbers give about 5 s,
+  no wait when there is room, later bookings count, stale/incomplete headers fall back, and the client
+  paces on the previous reply's headers. `FakeClock.advance` added for time passing without a wait.
+- **Offline vs live:** tests prove the request format, the schema rules and the wait arithmetic. Only a
+  live run shows that Groq accepts the schemas, how it counts their tokens, and the real waits.
+
+> **Interview notes (live T1 fixes)**
+> **Q: Why strict mode instead of tolerant parsing?** Constrained decoding makes a wrong shape impossible
+> at the source; tolerant parsing would hide a format problem and grow special cases.
+> **Q: Why trust the provider's headers over our own pacer?** They are the provider's actual state. Our
+> sliding window assumed tokens come back only after a full minute; Groq refills them continuously, so
+> the headers turned a 56 s wait into about 5 s. Our window stays as the fallback.
+
+## Live T1, second run: facts, visible suggestions and the title (8 Dec 2026)
+
+The second T1 run succeeded (3 calls, 8,016 tokens, 13.9 s of which 7.9 s waiting; Groq accepted the
+strict schemas; 768 tokens cached on the review call) but showed three content problems.
+
+**1. Request facts left out ("3 volunteers"; Anita Rao only as a task owner, not as project lead).**
+Root cause: the analysis extracts `facts`, but the brief sent to draft and revise never included them.
+- The brief now has `facts`. The draft step says every fact must appear, people with their roles (example
+  from the worked example, "Dana Lee, the Facilities lead", not T1's own data). The review checks it.
+- The code check missed it because "3" matched the "3" in "Weeks 3-5". A stated number is now matched
+  with the noun it counts ("3 volunteers", "8 weeks"): the noun must follow the number (one word may be
+  between). A number after a label ("Phase 1 runs") or a year keeps the old matching.
+
+**2. An invented budget split read like fact.** The rows were labelled as suggestions, but labels are not
+printed and the heading was the user's "Budget".
+- Model first: style rule 4 and the worked example now open a table or list of suggested rows with a
+  short line saying so ("We propose the following schedule, ..."); the review checks it; a code note tells
+  the reviewer when a section lacks it.
+- Code fallback (`introduce_suggestions`, after the review, before the hard rule): if a section's
+  Proposed/Recommended/Illustrative rows state a figure, date or name the request doesn't, and neither the
+  heading nor any paragraph says propose/recommend/suggest/estimate, one line is added: "Proposed budget,
+  for approval:" (Illustrative only: "Illustrative figures, for discussion:"). The heading is never
+  renamed. "Potential" risks are excluded: they already read as possibilities. A warning reports it.
+
+**3. Generic title ("Project Proposal").** The analyze step now says the title names the subject, with a
+neutral example ("Head Office Move Plan", not "Project Plan").
+
+- **Tests: 185 → 192.** Changed: the T1 checklist now expects "3 volunteers" and "8 weeks". New: a number
+  is mentioned only with its noun ("Weeks 3-5" isn't "3 volunteers"; "three volunteers" and "3 student
+  volunteers" are); a label number gets no noun; facts reach the draft and review prompts; the intro line
+  is added with the heading kept; no intro when one exists, for Potential risks, or for stated figures;
+  Illustrative wording; the reviewer gets the note first and the document shows the intro.
+- **Cost:** about +60 to +120 prompt tokens per call (T1 bookings: 3,889 / 4,330 / about 4,450).
+- **Offline vs live:** tests prove the brief, the checker and the fallback. Only a live run shows whether
+  the model now states the facts and introduces suggestions itself.
+
+> **Interview notes (T1 second run)**
+> **Q: Why not just rename the heading to "Proposed Budget"?** The user chose the section names; renaming
+> them breaks the request. An intro line says the same thing in the way a professional document would.
+> **Q: Why did the fact check miss "3 volunteers"?** It checked each number on its own anywhere in the
+> text. A number only means something with what it counts, so it now has to appear with its noun.
+
+## 2026-12-08 · Live T1, third run, and three fixes
+
+The third T1 run succeeded and the content fixes worked: the title names the subject, Background says
+"Anita Rao, the project lead … a team of three volunteers", and the model wrote the intro lines itself
+("We propose the following timeline:"). It took 4 calls, 13,551 tokens and 67.7 s, 57.5 s of it waiting.
+
+**1. A provider error caused a one-minute wait.** Groq rejected draft attempt 1 with `json_validate_failed`
+even in strict mode (the one retry worked). We neither logged the error body nor read the error reply's
+rate-limit headers, and the failed booking (4,362, real usage unknown) plus the retry was more than the
+8,000 bucket, so the pacer fell back to a full 60 s window.
+- The error's body (first 300 characters, which hold Groq's `failed_generation`) is logged.
+- The error reply's rate-limit headers go to the pacer, like a normal reply's.
+- When the need is more than the bucket holds, the wait is until Groq's reported reset, not a window.
+- Still one retry; nothing else for this intermittent failure.
+
+**2. A wrong date in Assumptions** ("ends 23 February 2027"; it is 2 March 2027). The analyze call
+calculated the end date itself, and assumptions went to the document without any check. Fixed at the
+cause, with no code that deletes assumptions:
+- The analyze step now gets the same derived-date block as draft and review, so it never calculates it.
+- The analyze prompt: an assumption is a planning choice where the request is silent, never a date or
+  figure computed from the request; a computed end date belongs in the timeline.
+- Assumptions now go through the same checks as sections: a code note flags an unstated date or figure;
+  review check 6 covers them and may return a corrected list (`assumptions`, null if unchanged); after the
+  review, the hard fact rule marks any unstated name, number or date "(to be confirmed)" (the derived end
+  date counts as stated). If the user asked for assumptions, a review that removes them all is ignored.
+
+**3. An intro line before the wrong paragraph.** The renderer printed every paragraph before the table.
+A paragraph ending with a colon is now printed last, directly before the section's list or table.
+
+Accepted as minor: slightly loose week dates in the suggested timeline.
+
+- **Tests: 192 → 202**, none changed. New: a Groq JSON error keeps its body snippet and headers; the error
+  is logged and the retry paces on its headers; a need above the bucket waits for the reset; the analyze
+  prompt has the derived date and the assumption rule; a wrong assumption date is noted and the review's
+  correction is used; a kept one is marked, not deleted; the derived end date counts as stated; the review
+  can't remove requested assumptions; colon paragraphs print before their table, and keep their place
+  without one.
+- **Cost:** T1 bookings about 3,973 / 4,330 / 4,654 (+84 analyze, +200 revise).
+- **Offline vs live:** tests prove the logging, the pacing arithmetic, the prompts, the checks and the
+  render order. Only a live run shows whether the model now leaves dates out of assumptions and whether
+  Groq sends rate-limit headers on a 400.
+
+> **Interview notes (T1 third run)**
+> **Q: Why not just delete a wrong assumption in code?** Code can't tell a wrong planning choice from a
+> right one; it can only see that a date or figure isn't in the request. So it gives the model the right
+> date up front, asks the review to correct it, and as a last resort marks it "(to be confirmed)", like
+> any other unstated fact, so nothing is silently lost.
+> **Q: Why did one failed call cost a minute?** The pacer didn't know what the failed call really used, so
+> it assumed the worst and waited out a full window. Groq's own headers on the error reply say how full the
+> bucket is, so the pacer now reads those and waits only for the refill.
+
+## 2026-12-08 · Live T1, fourth run (after the three fixes)
+
+Success: 3 calls, no failed attempts, 8,766 tokens (0 cached), 18.8 s, of which 11.9 s waiting (header
+pacing before the review). All request facts are in the document (Anita Rao leading, three volunteers,
+5 January 2027, ₹40,000, the goal); the timeline ends on 2 March 2027, the correct derived date; the
+suggested budget split adds up to ₹40,000 and opens with "We propose the following budget breakdown:",
+printed directly before its table. The analysis made no assumptions this time, so there is no Assumptions
+section and no wrong date. No warnings; 0 facts marked to be confirmed.
+- Not exercised: the provider-error path (no call failed) and the assumption checks (none to check);
+  both are covered only by offline tests so far.
+- Minor: Goals is one sentence; timeline owners are "Volunteer 1/2/3"; budget rows all name Anita Rao.
+
+## 2026-12-08 · Phase 5 live runs: T3 partial (expected), N1 failed (stopped)
+
+- **T3:** partial, as designed: the request's dates contradict each other. 4 calls (analyze attempt 1
+  rejected: outline covers were not R ids; the retry worked), 9,940 tokens, 31.8 s (24.8 s waiting).
+  The conflict appears under Open Questions and also as a bullet in Overview (said twice). No invented or
+  missing facts.
+- **N1 (meeting minutes): failed.** 3 calls, 7,880 tokens (3,328 cached), 45.8 s (37.3 s waiting; the
+  bucket was nearly empty after T3). "Requested item R2 ('Summary') is still missing after review: 'Summary'
+  is empty." The review returned S2 among its changed sections, and code replaced the draft's Summary
+  with it, so most likely the review returned Summary empty (probably to avoid repeating the decisions).
+  The replies weren't logged, so this is not confirmed. N2, N3 and S04 were not run.
+
+## 2026-12-08 · Fixes after the N1 failure
+
+1. **Merge guard.** A section the review returns with no content keeps its drafted version, with a
+   warning ("The review returned 'Summary' empty; the drafted version was kept."). A review never empties
+   a section. If the draft itself was empty, the completeness check still fails the run, as it should.
+2. **Revise prompt.** Check 2 adds: "Never empty or remove a requested section; a summary may briefly
+   restate the key decisions."
+3. **Repetition note removed.** The note '"…" is also in section X; say it once' was a blunt word match:
+   it can't tell a summary that restates the decisions from real repetition, and it most likely pushed
+   the review to empty Summary. The review's own checklist already covers repetition.
+4. **Logging.** Each code note is written to the app log ("Code note for S2: …"), next to the review's
+   change list ("Revise: …"), so the cause of a failure like N1's is visible. The live script shows both.
+5. **T3 conflict said twice.** Code already lists request conflicts under Open Questions, so the
+   conflict block now tells the draft and review steps not to state it in any section; the dates are
+   still copied exactly, never reconciled.
+
+- **Tests: 202 → 204.** Changed: the two repetition-note tests are now one test that expects no note
+  (and nothing removed); the T3 conflict test also checks the new wording. New: a section returned
+  empty keeps its draft (with the warning and the logged change list); the review is told never to empty a
+  requested section; code notes reach the app log.
+- **Offline vs live:** tests prove the guard, the prompts and the logging. Only a live run shows whether
+  the model now keeps Summary and leaves the conflict to Open Questions.
+
+> **Interview notes (N1 failure)**
+> **Q: Why did a correct-looking review fail the run?** The review replaced Summary with an empty section,
+> and code trusted it. Now code treats an empty replacement as no change: the model can improve a
+> section, never delete it.
+> **Q: Why remove a check instead of improving it?** It gave the model a wrong instruction in a case it
+> couldn't recognise, and the model's own review already covers repetition. A hint that misleads is worse
+> than no hint.
+
+## 2026-12-08 · Phase 5 live runs after the N1 fixes: N1, N2, N3, S04 all succeed
+
+| Run | Status | Calls | Tokens (cached) | Time (waiting) |
+|---|---|---|---|---|
+| N1 minutes | success | 3 | 7,752 (0) | 14.5 s (9.6 s) |
+| N2 feedback pilot | success | 3 | 8,039 (768) | 50.2 s (44.3 s) |
+| N3 sales minutes | success | 3 | 7,611 (0) | 46.6 s (41.1 s) |
+| S04 migration plan | success | 4 (1 failed) | 11,520 (2,816) | 72.7 s (63.3 s) |
+
+None was over 120 s. Most of the waiting came from running back to back: each run started with Groq's
+per-minute bucket nearly empty from the one before (23 to 1,192 tokens left).
+- N1: Summary kept; all facts present. Summary is thin ("discussed the product roadmap and upcoming
+  releases").
+- N2: the action plan's suggested roles are missing (every owner TBC, then one Open Question asks who owns
+  all six steps): the model read "Do not invent assigned people" as "no roles". The two assumptions
+  are also stated in Proposed Approach (said twice), and "e.g., Google Forms (to be confirmed)" reads oddly.
+- N3: clean; all facts present, no invented facts.
+- S04: the timeline conflict is handled (a 4-week phased plan), the owners are roles, and invented week
+  ranges are marked "(to be confirmed)". Analyze attempt 1 was rejected: missing_info item_id values were not
+  R ids (T3 had the same with outline covers). The storage tool and document count appear three times:
+  Overview, Management Decisions and Open Questions.
+
+## 2026-12-08 · Fixes for N2 and S04 (repetition, clutter, roles, ids)
+
+**1. Repetition.** Open Questions repeated S04's requested "Management Decisions", and N2 restated its
+assumptions in the approach. The review couldn't see either: Assumptions and Open Questions were added by
+the renderer after it. Now code builds both sections right after the draft (Assumptions from the
+analysis; Open Questions from the request's conflicts and missing_info). They go into the review's input
+as ordinary sections at the end, and the review removes repeats: check 6 says to say each thing once. Code
+never re-adds what the review removed. After the review, code adds only new questions, for table fields
+left "To be confirmed" (the review never saw those). The review may empty these two sections (then they
+are left out, without a warning), unless the user asked for assumptions. The separate
+`Revision.assumptions` field from the T1 fix is gone: the review edits the Assumptions section like any
+other, and the hard fact rule covers it as a section. Open questions are never fact-marked.
+
+**2. Clutter.** In S04, code marked nothing ("0 facts marked"): the model wrote "(to be confirmed)" in
+the Timeline cells itself, probably because the request says "Do not invent confirmed dates". In N2,
+code marked "Google Forms" in an assumption. Fixes:
+- Style rule 9: a suggestion is already unconfirmed; never add "(to be confirmed)" to it.
+- Formatting cleanup: in a section whose heading or intro presents its rows as a proposal, a "(to be
+  confirmed)" on a row labelled as a suggestion is removed. Unlabelled rows and plain sentences are still
+  marked by the hard rule.
+
+**3. N2 roles.** The analysis isn't in the log, but the document shows the cause. Every missing_info
+detail is printed as an Open Question, and N2's only one was the code's "Who will own…?" for TBC owners. So
+missing_info was empty, the hard rule changed no owner (no warning), and the draft wrote "TBC" itself:
+style rule 9 ("To be confirmed for an owner … the request doesn't give") overrode rule 8 (suggest a
+role), helped by "Do not invent assigned people". Fixed in the prompts, with no code rule:
+- Rule 8: only named people may not be invented; a suggested role ("Survey lead") is a labelled
+  suggestion; when the request asks for suggested roles or names no owner, suggest a role.
+- Rule 9: "To be confirmed" only for a fact only the user can give (a named person, a date, an amount).
+- Analyze point 5: a suggested role or a risk is a suggestion, not missing info.
+- Review check 2: requested suggested roles are roles, not "To be confirmed".
+- The analysis (requested items, missing_info, assumption count) is now written to the app log.
+
+**4. Analyze ids.** The analyze prompt says covers and missing_info item_id use the requested_items ids
+exactly (R1, R2, …), never a name. The id check moved from schema validation to the planner's outline
+check, so the retry feedback lists the valid ids ("Phases, storage tool are not (the only valid ids are R1,
+R2)"). If a wrong id is still there after the one retry, it is dropped from the plan, and the run doesn't
+fail.
+
+- **Tests: 204 → 217.** Changed:
+  - Three expect the code-built Assumptions section after the planned sections.
+  - Two assumption tests now use the Assumptions section (the review edits it; one emptied by the review
+    is kept when requested).
+  - The schema-validation id test is now a planner feedback test.
+- New (`test_regressions_phase5.py`):
+  - The review input shows both closing sections.
+  - A removed question stays removed; all can be removed without making the run partial.
+  - A later TBC field still becomes a question.
+  - Clutter is removed only on labelled rows in a proposal section; questions are never marked.
+  - The role prompts; the analysis log.
+  - Id feedback with valid ids, or "leave them empty"; a leftover wrong id is dropped.
+- **Cost:** bookings about 4,123 / 4,399 / 4,824 (worst case 6,399, under the 7,500 cap).
+- **Offline vs live:** tests prove the flow, the guard and the cleanups. Only live runs show whether the
+  model removes the repeats, writes roles and uses the right ids.
+
+> **Interview notes (N2/S04)**
+> **Q: Why build Assumptions and Open Questions before the review?** A reviewer can only remove a repeat it
+> can see. Adding those sections after the review meant no one ever checked them against the rest.
+> **Q: Why didn't you add a code rule to fill in roles?** Code can't write a sensible role; the model can.
+> The cause was two prompt rules pulling in opposite directions, so the fix is in the prompts.
+
+## 2026-12-08 · Live N2 (success) and S04 (failed at analyze)
+
+- **N2:** success. 3 calls, 8,462 tokens, 19.3 s (13.3 s waiting). The analysis had no missing_info (now
+  logged). Each action-plan row has a suggested role (Project lead, Survey coordinator, Customer outreach
+  team, Data analyst). The assumptions appear once, in Assumptions; no "(to be confirmed)" clutter; no
+  warnings. Weak spot: the review cut the approach statements from Summary after the "mostly not in the
+  request" code note, so the requested "practical approach" is thin: Summary only restates the
+  constraints, and the action plan carries the approach.
+- **S04:** failed, 65 s after N2. 2 calls, 5,918 tokens, 4.8 s. Both analyze attempts returned
+  `"title": null`, and the retry feedback ("document requests must set: title") didn't change that. The
+  strict schema allows null for title (it is nullable for non-document requests), so constrained
+  decoding never forces a title. Not yet fixed.
+
+## 2026-12-08 · Fixes: required title, support note only for records
+
+1. **Title.** `title` and `document_type` are now plain strings, empty only for a request that isn't
+   for a document. With strict outputs, every property is required and these are no longer nullable, so
+   constrained decoding makes the model write them (S04 returned `"title": null` twice). The validator
+   still rejects an empty title for a document request. The API reports no title for a refused request.
+2. **Support note only for record documents.** The "… is mostly not in the request; keep only stated
+   facts" note now goes only to record documents (minutes, reports of what happened), where every
+   sentence must be supported. A plan or proposal is expected to add approach content: in N2 the note
+   made the review cut the requested practical approach. Invented names, numbers and dates are still
+   caught by the hard rule in every document.
+
+- **Tests: 217 → 220.** Changed: three tests of the note's mechanics now use a record document; the T1
+  pipeline test now checks that a proposal gets no support note (the review's own fix is still used).
+  New: a proposal gets no note for approach content while a record does; title and document_type are
+  required non-null strings in the strict schema; a refused request reports no title.
+- **Offline vs live:** tests prove the schema and which notes are sent. Only a live run shows that the
+  model now always writes a title and keeps the approach.
+
+> **Interview notes (title, support note)**
+> **Q: Why did retry feedback not fix the missing title?** Strict mode only lets the model write what the
+> schema allows, and null was allowed. Making the field a non-null string fixes it at the source; the
+> feedback can't override the schema.
+> **Q: Why switch off a safety check for plans?** It measured word overlap with the request, which is right
+> for minutes but wrong for a plan, whose job is to add an approach. The fact checks that matter (names,
+> numbers, dates) still run on everything.
+
+## 2026-12-08 · Live S04 and N2 after the title and note fixes: both succeed
+
+| Run | Status | Calls | Tokens (cached) | Time (waiting) |
+|---|---|---|---|---|
+| S04 migration plan | success | 3 | 8,871 (1,280) | 21.3 s (15.1 s) |
+| N2 feedback pilot (65 s later) | success | 3 | 8,456 (512) | 23.3 s (15.9 s) |
+
+- **S04:**
+  - The title is set on the first try and the ids are R ids.
+  - Owners are roles; no "(to be confirmed)" clutter.
+  - The decisions are listed once (missing_info was empty, so there is no Open Questions section).
+  - Problem: the plan says the parallel work meets both the two-week target and the three-week review
+    "without extending the overall schedule", and it schedules the migration in Week 2 while the access
+    review runs to Week 3. The timeline conflict isn't resolved; the plan papers over it.
+- **N2:**
+  - Every action row has a role.
+  - The review removed the "Google Forms / SurveyMonkey" examples from Assumptions after the
+    assumption note; no support note was sent.
+  - Still thin on approach: the analysis made the requested items "First/Second/Third section of the
+    proposal" (from "Group the content into three sections") instead of approach, action plan and risks.
+    So there is no approach section, and the completeness check can't see that the approach is missing.
+  - Minor: "(e.g., Google Forms)" in a row; "offer a brief incentive" sits uneasily with no budget; the
+    assumptions overlap the first two action rows.
+
+## 2026-12-08 · Prompt fixes for S04/N2 content, and per-call reasoning effort
+
+1. **S04: the timeline conflict was papered over.** Analyze point 3: when the request's constraints
+   conflict, one requested item is an honest resolution (extend the timeline, or name what has to give).
+   Review check 5: a schedule never puts a step before something it depends on has finished, and never
+   claims a conflict is solved when it isn't.
+2. **N2: the requested items were "First/Second/Third section".** Analyze point 3: "Group the content
+   into three sections" is a layout instruction, not three items; each thing the request asks to include
+   (an approach, an action plan, risks) is an item.
+3. **Reasoning effort per call.** It's now a sampling setting per call: analyze uses
+   `GROQ_REASONING_EFFORT` (low); draft and review use `REASONING_EFFORT_DRAFT` / `REASONING_EFFORT_REVISE`,
+   both "medium" by default. It's a model-quality lever instead of more rules; there is time headroom
+   (about 22 s against 120 s). Reasoning tokens (Groq's `completion_tokens_details.reasoning_tokens`, if
+   reported) are logged per call with the effort used, and summed per request. Note: reasoning tokens count
+   toward each call's completion cap and the per-minute limit.
+
+- **Tests: 220 → 224.** Changed: the analyze sampling test now also expects reasoning "low", and draft and
+  review "medium". New: the transport sends the call's effort and reads reasoning tokens; reasoning tokens
+  are counted and logged; the analyze prompt treats a section count as layout and a conflict as an item; the
+  review prompt has the dependency and unsolved-conflict check.
+- **Offline vs live:** tests prove the settings reach Groq and the prompts. Only a live run shows the cost
+  of "medium" and whether it helps.
+
+## 2026-12-08 · Live S04 with medium reasoning: partial (review failed), N2 not run
+
+S04: partial. 4 calls (2 failed), 16,841 tokens (768 cached), 60.6 s (41.5 s waiting): over both limits
+set for this trial (60 s, 15K tokens).
+- Analyze (low, 279 reasoning tokens): the requested items are now real items, and missing_info
+  is filled.
+- Draft (medium, 815 reasoning tokens, 3.2 s): fine. The conflict is now handled honestly ("aligned to the
+  longer three-week access review"; management must accept the longer duration).
+- Review (medium): Groq rejected both attempts with `json_validate_failed`, even in strict mode ("additional
+  property" in an item; a section written as a string). The new error-body log showed the cause. Groq sent
+  rate-limit headers on the 400s, so the retry was paced on them (27.4 s, not a full minute). The draft was
+  kept, so its repeats were never reviewed: Management Decisions and Open Questions both list the storage
+  tool and the document count. "Accept the three-week project duration" also disagrees with the
+  Weeks 3–4 migration row.
+- Reasoning tokens on the failed attempts are not reported (each was charged its full 5,138 booking).
+- Stopped here, so N2 was not run. Recommendation: revert draft and review to "low" (the trial's rule);
+  keep the prompt fixes, which worked.
+
+## 2026-12-08 · Reasoning effort: draft medium, review low
+
+The middle ground, as agreed. The draft stays "medium" (fine in the trial: 815 reasoning tokens,
+3.2 s); the review goes back to "low" (`REASONING_EFFORT_REVISE` default), because both medium review
+replies were rejected as invalid JSON. The prompt fixes stay. Tests: 224, one changed (the review's
+sampling now expects "low").
+
+## 2026-12-08 · Live S04, draft medium + review low: partial again (review JSON rejected)
+
+S04: partial. 4 calls (2 failed), 16,916 tokens (768 cached), 51.2 s (40.8 s waiting). Analyze (low, 188
+reasoning tokens) and draft (medium, 1,081 reasoning tokens, 3.7 s) were fine. The review was rejected
+by Groq twice at **low** effort as well, so reasoning effort is not the cause.
+
+Cause, from the four logged error bodies (two runs):
+- Every rejection was a reply that leaves out keys the strict schema requires (`items`; the unused
+  column labels), adds a key, or writes a section as a string.
+- So Groq checks the reply against the schema after it is generated, but doesn't hold this model to the
+  schema while writing it. The model writes the way our worked example does, which leaves out empty
+  keys.
+- Our own Pydantic validation would accept the missing-key replies (those fields have defaults).
+- The review is more exposed than the draft, because it returns partial edits of a now longer document
+  (closing sections included), and check 6 says "return it with no items".
+- Over 15K tokens only because the two failed review attempts were each charged their full 5,123 booking.
+
+Document (the draft, not reviewed): the conflict is stated, but migration (Weeks 2–3) still overlaps the
+access review (Weeks 1–3), and Management Decisions and Open Questions repeat the storage tool, the
+document count and IT availability: exactly what the review should have fixed.
+
+## 2026-12-08 · Every key in the example; our schema judges replies Groq rejects
+
+1. **Prompt.** The worked example now writes every key (`[]` or `null` when empty, all four column
+   labels, every row field) under the line "Write every key; use [] or null when empty". The review asks
+   for complete sections with every key, and "an empty items list" instead of "no items".
+2. **Our validation is the judge of the format.** When Groq rejects a reply with `json_validate_failed`,
+   the `failed_generation` from its error body is validated with our own Pydantic schema (and the
+   call's code check). If it passes, it is used, with a warning that strict validation was bypassed by our
+   own, and the attempt is recorded as "recovered" (not counted as a failed attempt). If it doesn't pass,
+   the call is retried as before. Strict mode stays on.
+
+- **Tests: 224 → 231.** New: the failed generation is read from Groq's error body; a rejected reply our
+  schema accepts is used without a retry; one our schema rejects, or one with check problems, is retried;
+  the example writes every key; the review asks for every key and an empty items list; in the pipeline, a
+  review reply shaped like S04's rejections is used and the run succeeds with no failed attempts.
+- **Cost:** bookings about 4,298 / 4,474 / 4,956 (worst case 6,474, under the 7,500 cap).
+
+> **Interview notes (strict mode vs our validation)**
+> **Q: Why accept a reply Groq rejected?** Groq rejected it against a stricter wire schema (every key
+> present). Our Pydantic model is the real contract: missing optional keys have defaults there. Groq's
+> check is a convenience. When it and our check disagree, ours decides, and a malformed reply is still
+> retried.
+
+## 2026-12-08 · Live S04 after the example and own-validation fixes: success
+
+S04: success. 4 calls (1 failed), 15,478 tokens (256 cached), 47.5 s (31.7 s waiting).
+- Draft attempt 1 was rejected by Groq; our schema rejected it too (sections written as strings, a
+  missing id), so it was retried, correctly. The retry worked (medium, 1,584 reasoning tokens, 5.5 s). The
+  failed attempt's full 4,594 booking is why the run is just over 15K.
+- The review succeeded on the first attempt (low, 151 reasoning tokens, 1.6 s).
+- Content: the conflict is resolved honestly (extend to at least three weeks; management must accept
+  it); owners are roles; no Open Questions repeat the decisions.
+- Problems:
+  - The "only restates the request" note misfired on the proposed row "Phase 3 – Migration (move documents
+    to shared folder)". The review removed its label, so the hard rule turned its "Week 3" into TBC and
+    added an Open Question for it.
+  - "Extend the schedule to at least three weeks" appears three times: a timeline row, a management
+    decision, and the only assumption.
+
+## 2026-12-08 · Restatement note removed; review back to medium (offline only)
+
+1. **The "only restates the request" note is removed entirely.** It is the fourth word-match note to
+   misfire (repetition, support, restatement): in S04 it called a proposed phase row a restatement, the
+   review removed the row's label, and the hard rule then turned its week into TBC. The review's own
+   checklist (check 3) already covers restated requests. Code keeps the exact-fact checks (names, numbers,
+   dates: the hard rule, late dates, request facts never mentioned, unintroduced suggested figures) and the
+   format checks.
+2. **Review reasoning effort back to medium** (`REASONING_EFFORT_REVISE` default). Format failures are now
+   handled by the complete worked example and by our own validation of Groq's `failed_generation`. Draft
+   stays medium, analyze low.
+
+- **Tests: 231** (none added). Changed: the restatement-note test now checks that no such note is sent
+  (with the S04 phase row as an example); the sampling test expects "medium" for the review again.
+- **Not run live today:** the daily quota is nearly used up. Next, with approval: S04 once, wait 60 s,
+  N2 once.
+- **Still word-match in code, for a later decision:** the note on unlabelled items ("has no label but is
+  not stated in the request"), which uses suggestion words or the word-overlap measure, and the weak-support
+  note for record documents.
+
+> **Interview notes (removing word-match notes)**
+> **Q: Why remove checks instead of tuning them?** Each word-match note guessed at meaning from shared
+> words and, when it guessed wrong, told the model to make a good document worse. Exact checks on names,
+> numbers and dates can't be fooled that way; judging meaning is the review's job.
+
+## 2026-12-08 · Unlabelled-item note removed (offline only)
+
+The note '"…" has no label but is not stated in the request; label it or remove it' is removed: both the
+suggestion-word trigger ("should", "consider", "propose"…) and the word-overlap trigger. Labels are the
+review's job (checks 1 and 4), and the hard rule still catches invented names, numbers and dates. The weak-
+support note stays, for record documents only.
+
+Code notes to the review are now: sentences about the document, weak support (records only, paragraphs),
+exact facts the request doesn't state, dates after the derived end, placeholder text, suggested figures
+without an intro line, assumptions with an unstated date or figure, and request facts never mentioned.
+
+- **Tests: 231** (none added). Changed: the unlabelled-suggestion test now expects no note; the T2 minutes
+  test now checks that an invented name ("Vikram") is still noted, while an invented point with no exact
+  fact ("Discuss onboarding UX next time…") is left to the review.
+- **Trade-off to watch:** in minutes, an invented bullet with no name, number or date now relies on the
+  review alone (the support note checks paragraphs, not bullets).
+- **Next, with approval:** S04 once, wait 60 s, N2 once.

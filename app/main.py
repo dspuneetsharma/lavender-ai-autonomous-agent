@@ -36,7 +36,7 @@ def create_app(settings: Settings | None = None, pipeline: AgentPipeline | None 
         configure_logging(settings.log_level)
         if pipeline is None:
             client = build_llm_client(settings)
-            app.state.pipeline = AgentPipeline(client, DocxRenderer(settings.output_dir), settings)
+            app.state.pipeline = AgentPipeline(client, DocxRenderer(settings.output_dir, settings.document_footer), settings)
         logger.info("Agent ready (model %s)", settings.groq_model)
         yield
 

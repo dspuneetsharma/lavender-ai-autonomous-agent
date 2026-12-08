@@ -1,308 +1,146 @@
-"""Mandatory review in bounded chunks, then repair (max N sections), re-grounding and verification."""
+"""Step 3: one review-and-revise call over the whole draft. No repair loop and no second review.
+
+The model gets the draft plus code notes (advisory findings that may be wrong) and returns only the
+sections it changed, plus a short change list; code merges them back. If the call fails, the draft is kept
+and the run continues with a warning (only a used-up daily quota stops the request).
+"""
 
 import logging
-from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
+from app.agent.drafter import with_content
 from app.agent.prompting import (
-    assumptions_block,
-    category_guidance,
+    brief_json,
     conflicts_block,
     derived_facts_block,
-    document_line,
     join_blocks,
-    request_block,
-    requested_items_block,
-    section_json,
-    system,
-    user,
+    sections_json,
+    step_messages,
 )
 from app.config import Settings
-from app.grounding import ground_sections, is_substantive
-from app.llm import LLMClient, LLMError, Message, RequestBudget
-from app.schemas import Analysis, Plan, ReviewIssue, ReviewResult, Section, Task
-from app.tools import CONTENT_RULES, TOOLS
+from app.llm import LLMClient, LLMError, Message, RequestBudget, Sampling
+from app.schemas import Analysis, Plan, Revision, Section
 
 logger = logging.getLogger(__name__)
 
-REVIEW_PROMPT = """You review sections of a document against the user's request.
-{document}
-{guidance}
+REVISE_STEP = """Step 3 of 3: review the draft below against the request and the style guide, and fix it. \
+The draft is the whole document as the reader will see it, ending with the Assumptions and Open Questions \
+sections code built.
+Check:
+1. Every item or sentence without a label (decision, action, attendee, owner, date, figure) is stated in \
+the request; otherwise label it as a suggestion or remove it.
+2. Every fact in the brief's facts appears in the document (people with their roles), nothing is said \
+twice across sections, every requested item is fulfilled (requested suggested roles are roles such as \
+"Survey lead", not "To be confirmed"), and content sits under the right heading. Never empty or remove a \
+requested section; a summary may briefly restate the key decisions.
+3. No item repeats the request's instructions as a suggestion; a restated request fact has no label and \
+no added claims.
+4. Labels: suggestions labelled and worded as suggestions, request facts unlabelled, "Potential" only for \
+risks, no label words in the text. A table or list of suggested rows opens with a short line saying they \
+are proposed.
+5. No sentence about the document or the request. A schedule never puts a step before something it \
+depends on has finished, and never claims a conflict is solved when it isn't: say what has to give.
+6. Assumptions and Open Questions: each assumption is a planning choice where the request is silent, never \
+a date or figure computed from the request, and agrees with the request and the derived dates. Say each \
+thing once: remove an open question that another section already lists (a decision management must \
+confirm), and an assumption restated in another section (keep it in Assumptions). Return either section \
+complete if you change it; return it with an empty items list if every entry was a repeat.
+The code notes come from automatic checks: they are hints and may be wrong. A short introductory or linking \
+sentence that adds no new facts is fine even if a note says it is mostly not in the request; keep the \
+writing natural rather than stiff.
+Return only the sections you changed, each complete (all its paragraphs, items and table; write every key, \
+using [] or null when empty) with its id, \
+and a short list of the changes. If nothing needs changing, return empty lists."""
 
-Report only real problems; return an empty issues list when the sections are fine. Issue types:
-- unsupported_fact: a name, date, number, owner or decision that is not in the request and is not a \
-labelled proposal or a cited assumption, or an item citing an assumption that does not support it; also \
-a claim about the current situation, a problem, a cause or a benefit that the request does not state, \
-written as fact.
-- missing_requested_item: a requested item the section should fulfil but does not. "To be confirmed" \
-does not fulfil an explicit request for suggestions such as suggested roles. A missing requested item \
-is always material. Judge it only against the requested items listed for these sections; content in \
-another section of the document (listed by heading when present) is not missing.
-- unlabelled_proposal: a recommendation worded as already agreed, or a proposal item without a label. \
-The valid labels are exactly "Proposed", "Recommended", "Potential" and "Illustrative", on any item type; \
-a decision the user still has to make, or a suggested one, correctly carries one of them.
-- contradiction: content that conflicts with the request or another section, e.g. different dates, \
-order, scope or decisions for the same phase, deliverable or choice.
-- quality: unclear, repetitive or unprofessional writing, or content placed under the wrong heading.
-Severity is "material" if the issue makes a section wrong or misleading, otherwise "minor". Substantial \
-duplication of another section's content, or content under the wrong heading, is material; a brief \
-restatement of key decisions in a summary is legitimate and not an issue. \
-"To be confirmed" is a valid value for facts only the user can supply, not an issue. Names the request \
-gives (e.g. assigned owners) are records, not an issue. Assumptions are made visible by the automatic \
-Assumptions section and by items citing an assumption_id (shown as "Assumption A1"); "Assumption" is not \
-an item label, so if the user asked for something to be labelled as an assumption, the fix is to cite \
-its assumption_id, not to change the label. section_id must \
-be the id shown for the section."""
-
-REPAIR_PROMPT = """You are repairing one section of a document after review.
-{document}
-{guidance}
-
-{tool_instructions}
-
-{content_rules}
-
-Rewrite the section so every listed issue is fixed. Keep everything that is correct."""
-
-
-class ReviewIncomplete(Exception):
-    """Review, repair or verification could not finish; review is mandatory, so the request fails."""
-
-    def __init__(self, reason: str) -> None:
-        super().__init__(reason)
-        self.reason = reason
+# Below this many completion tokens a revision of even one section can't fit, so the call is skipped.
+MIN_REVISE_COMPLETION = 800
 
 
 @dataclass
-class ReviewOutcome:
-    """Sections after repair, warnings from minor issues and grounding, and issues still open."""
+class RevisionOutcome:
+    """Sections after the revision, what the model says it changed, and warnings for the user."""
 
     sections: list[Section]
+    ran: bool
+    changes: list[str] = field(default_factory=list)
+    changed_ids: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
-    unresolved: dict[str, list[str]] = field(default_factory=dict)
-    repaired_ids: list[str] = field(default_factory=list)
 
 
-def review_and_repair(
+def revise(
     sections: Sequence[Section],
+    notes: Mapping[str, Sequence[str]],
     plan: Plan,
     analysis: Analysis,
     request_text: str,
     client: LLMClient,
     budget: RequestBudget,
     settings: Settings,
-    code_issues: dict[str, list[str]] | None = None,
-) -> ReviewOutcome:
-    """Review all content sections, repair flagged ones, re-ground and verify them.
+) -> RevisionOutcome:
+    """Review and revise the whole draft in one call; never raises LLMError (DailyLimitReached propagates)."""
+    messages = revise_messages(sections, notes, plan, analysis, request_text)
+    room = settings.per_call_token_cap - client.worst_case_tokens(messages, Revision, 0)
+    max_completion = min(settings.completion_tokens_revise, room)
+    if max_completion < MIN_REVISE_COMPLETION:
+        return RevisionOutcome(
+            sections=list(sections),
+            ran=False,
+            warnings=["The draft was too long to review in one call; it was kept as drafted."],
+        )
+    try:
+        result = client.chat_json(
+            messages, Revision, purpose="revise", max_completion_tokens=max_completion, budget=budget,
+            sampling=Sampling(reasoning_effort=settings.reasoning_effort_revise),
+        )
+    except LLMError as exc:
+        logger.warning("Revise failed: %s", exc.reason)
+        return RevisionOutcome(
+            sections=list(sections),
+            ran=False,
+            warnings=[f"The review step could not run ({exc.reason}); the draft was kept as written."],
+        )
+    return merge_revision(sections, result)
 
-    A section is repaired when the reviewer reports a material issue or code found a problem
-    (`code_issues`: unsupported or meta sentences, missing request facts, late dates, ...). Reviewer-flagged
-    sections come first, because an unrepaired material issue fails the run; code-only sections fill the
-    remaining repair slots. A code-only repair never fails the run: if the repair call fails, empties the
-    section or the verification finds a material issue, the original section is kept and code applies its
-    own fallback afterwards.
-    """
-    reviewable = [section for section in sections if section.missing_source_note is None]
-    outcome = ReviewOutcome(sections=list(sections))
-    headings = [section.heading for section in reviewable]
-    material = _review(
-        reviewable, headings, analysis, request_text, client, budget, settings, outcome.warnings
-    )
-    by_id = {section.task_id: section for section in sections}
-    reviewable_ids = {section.task_id for section in reviewable}
-    code_issues = {sid: problems for sid, problems in (code_issues or {}).items() if sid in reviewable_ids}
-    if not material and not code_issues:
-        return outcome
 
-    queue = [*material, *(sid for sid in code_issues if sid not in material)]
-    to_repair = queue[: settings.max_repair_sections]
-    for section_id in queue[settings.max_repair_sections:]:
-        if section_id in material:
-            outcome.unresolved[section_id] = material[section_id]
-
-    tasks = {task.id: task for task in plan.tasks}
-    repaired: list[Section] = []
-    for sid in to_repair:
-        problems = [*material.get(sid, []), *code_issues.get(sid, [])]
-        try:
-            repaired.append(_repair(by_id[sid], problems, tasks, analysis, request_text, client, budget, settings))
-        except ReviewIncomplete as exc:
-            if sid in material:
-                raise
-            outcome.warnings.append(f"'{by_id[sid].heading}': could not repair code findings; kept as written ({exc.reason}).")
-    grounded = ground_sections(repaired, analysis, request_text)
-    outcome.warnings.extend(grounded.warnings)
-
-    still_open = (
-        _review(grounded.sections, headings, analysis, request_text, client, budget, settings, outcome.warnings)
-        if grounded.sections
-        else {}
-    )
-    for section in grounded.sections:
-        sid = section.task_id
-        problem = None
-        if not is_substantive(section, grounded.emptied_section_ids):
-            problem = ["repair left no supported content"]
-        elif sid in still_open:
-            problem = still_open[sid]
-        if problem and sid not in material:
-            outcome.warnings.append(f"'{section.heading}': repair of code findings caused a new issue; kept as written.")
+def merge_revision(sections: Sequence[Section], revision: Revision) -> RevisionOutcome:
+    """Replace each changed section's content; ids the draft doesn't have are ignored with a warning.
+    A review never empties a drafted or requested section: one returned with no content keeps its draft.
+    Only the code-built Assumptions or Open Questions (when not requested) may be emptied, every entry
+    having been a repeat; the empty section is then left out."""
+    by_id = {section.id: section for section in sections}
+    outcome = RevisionOutcome(sections=[], ran=True, changes=list(revision.changes))
+    for changed in revision.sections:
+        if changed.id not in by_id:
+            outcome.warnings.append(f"The review returned an unknown section {changed.id}; it was ignored.")
             continue
-        if problem:
-            outcome.unresolved[sid] = problem
-        by_id[sid] = section
-
-    outcome.repaired_ids = to_repair
-    outcome.sections = [by_id[section.task_id] for section in sections]
+        current = by_id[changed.id]
+        emptied = not (changed.paragraphs or changed.items or (changed.table is not None and changed.table.rows))
+        if emptied and (current.kind == "body" or current.required):
+            heading = by_id[changed.id].heading
+            logger.warning("Revise returned section %s ('%s') empty; keeping the draft", changed.id, heading)
+            outcome.warnings.append(f"The review returned '{heading}' empty; the drafted version was kept.")
+            continue
+        by_id[changed.id] = with_content(by_id[changed.id], changed)
+        outcome.changed_ids.append(changed.id)
+    outcome.sections = [by_id[section.id] for section in sections]
     return outcome
 
 
-def _review(
+def revise_messages(
     sections: Sequence[Section],
-    document_headings: Sequence[str],
+    notes: Mapping[str, Sequence[str]],
+    plan: Plan,
     analysis: Analysis,
     request_text: str,
-    client: LLMClient,
-    budget: RequestBudget,
-    settings: Settings,
-    warnings: list[str],
-) -> dict[str, list[str]]:
-    """Review in chunks; minor issues go to `warnings`, material ones are returned per section id.
-
-    `document_headings` lists every reviewed section, so a chunk knows what the rest of the document holds.
-    """
-    material: dict[str, list[str]] = defaultdict(list)
-    headings = {section.task_id: section.heading for section in sections}
-    for chunk in _chunks(sections, document_headings, analysis, request_text, client, settings):
-        messages = review_messages(chunk, analysis, request_text, document_headings)
-        for issue in _review_chunk(chunk, messages, client, budget, settings):
-            if issue.section_id not in headings:
-                continue
-            if issue.severity == "material":
-                material[issue.section_id].append(f"{issue.type}: {issue.problem}")
-            else:
-                warnings.append(f"'{headings[issue.section_id]}': {issue.problem}")
-    return dict(material)
-
-
-def _chunks(
-    sections: Sequence[Section],
-    document_headings: Sequence[str],
-    analysis: Analysis,
-    request_text: str,
-    client: LLMClient,
-    settings: Settings,
-) -> list[list[Section]]:
-    """Greedily pack sections so every chunk's reservation is within the per-call cap."""
-
-    def fits(chunk: list[Section]) -> bool:
-        messages = review_messages(chunk, analysis, request_text, document_headings)
-        reserved = client.reservation_tokens(messages, ReviewResult, settings.completion_tokens_task)
-        return reserved <= settings.per_call_token_cap
-
-    chunks: list[list[Section]] = []
-    current: list[Section] = []
-    for section in sections:
-        if fits([*current, section]):
-            current.append(section)
-            continue
-        if current:
-            chunks.append(current)
-        if not fits([section]):
-            raise ReviewIncomplete(
-                f"Section '{section.heading}' is too large to review within the per-call cap."
-            )
-        current = [section]
-    if current:
-        chunks.append(current)
-    return chunks
-
-
-def _review_chunk(
-    chunk: Sequence[Section],
-    messages: list[Message],
-    client: LLMClient,
-    budget: RequestBudget,
-    settings: Settings,
-) -> list[ReviewIssue]:
-    purpose = "review " + ",".join(section.task_id for section in chunk)
-    try:
-        result = client.chat_json(
-            messages,
-            ReviewResult,
-            purpose=purpose,
-            max_completion_tokens=settings.completion_tokens_task,
-            budget=budget,
-        )
-    except LLMError as exc:
-        raise ReviewIncomplete(f"Review could not complete: {exc.reason}") from exc
-    return result.issues
-
-
-def review_messages(
-    chunk: Sequence[Section],
-    analysis: Analysis,
-    request_text: str,
-    document_headings: Sequence[str] = (),
 ) -> list[Message]:
-    """Review prompt: request, covered requested items and assumptions are always included.
-
-    Headings of the document's other sections are listed so content placed there is not reported missing.
-    """
-    prompt = REVIEW_PROMPT.format(document=document_line(analysis), guidance=category_guidance(analysis))
-    covered = {item_id for section in chunk for item_id in section.covers}
-    sections_text = "\n".join(f"Section {s.task_id}: {section_json(s)}" for s in chunk)
-    shown = {section.heading for section in chunk}
-    others = [heading for heading in document_headings if heading not in shown]
-    content = join_blocks(
-        request_block(request_text),
-        requested_items_block(analysis, covered),
-        assumptions_block(analysis),
+    note_lines = [f"- {section_id}: {note}" for section_id, found in notes.items() for note in found]
+    step = join_blocks(
+        REVISE_STEP,
+        f"Brief: {brief_json(analysis, plan, with_assumptions=False)}",  # they are in the draft
         conflicts_block(analysis, request_text),
         derived_facts_block(request_text),
-        f"Other sections of the document (not shown): {', '.join(others)}" if others else None,
-        f"Sections to review:\n{sections_text}",
+        f"Draft:\n{sections_json(sections)}",
+        "Code notes:\n" + "\n".join(note_lines) if note_lines else "Code notes: none.",
     )
-    return [system(prompt), user(content)]
-
-
-def _repair(
-    section: Section,
-    problems: Sequence[str],
-    tasks: dict[str, Task],
-    analysis: Analysis,
-    request_text: str,
-    client: LLMClient,
-    budget: RequestBudget,
-    settings: Settings,
-) -> Section:
-    """One rewrite with the review feedback, using the section's original tool."""
-    task = tasks[section.task_id]
-    tool = TOOLS[task.tool]
-    prompt = REPAIR_PROMPT.format(
-        document=document_line(analysis),
-        guidance=category_guidance(analysis),
-        tool_instructions=tool.instructions,
-        content_rules=CONTENT_RULES,
-    )
-    content = join_blocks(
-        request_block(request_text),
-        requested_items_block(analysis, section.covers),
-        assumptions_block(analysis),
-        conflicts_block(analysis, request_text),
-        derived_facts_block(request_text),
-        f"Current section {section.task_id}: {section_json(section)}",
-        "Issues to fix:\n" + "\n".join(f"- {problem}" for problem in problems),
-    )
-    try:
-        repaired = client.chat_json(
-            [system(prompt), user(content)],
-            tool.output_schema,
-            purpose=f"repair {section.task_id}",
-            max_completion_tokens=settings.completion_tokens_task,
-            budget=budget,
-        )
-    except LLMError as exc:
-        raise ReviewIncomplete(f"Repair of '{section.heading}' could not complete: {exc.reason}") from exc
-    return tool.to_section(task, repaired)
+    return step_messages(request_text, step)
